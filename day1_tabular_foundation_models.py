@@ -54,10 +54,10 @@
 # | Block | Time | Core Focus | Key Artifact |
 # |---|---|---|---|
 # | **0. Setup and Helpers** | 0:00 to 0:08 | Colab T4 switch, install, hardware check, and display helpers | GPU diagnostics and estimator registry |
-# | **1. How TFMs Work** | 0:08 to 0:28 | Chirp gap puzzle, `predict_distribution()`, SCM pretraining, proper scores, extrapolation limit, **Explore 1** | **Fig 1A, Table 1, Fig 1B** |
-# | **2. `lazy` API & Grids** | 0:28 to 0:46 | Pinned `TabArena` / `CTR23` splits, 5-model `tabarena_houses` pool, `Grid` log transform *(Optional Skip A)*, **Explore 2** | **Table 2, Fig 2A, Table 3, Fig 2B** |
-# | **3. Shift & Efficiency** | 0:46 to 1:05 | Sample-efficiency curve vs. GBT, covariate-shift diagnosis, 150-row in-context repair, **Explore 3** | **Fig 3A, Table 4, Fig 3B** |
-# | **4. `lazy.interp`** | 1:05 to 1:27 | `houses` permutation/groups/`buildup`, five-question method guide, `concrete` LOCO/Shapley/IG/`explain_context`, **Explore 4** *(Skip B)* | **Fig 4A to 4D, Table 5** |
+# | **1. How TFMs Work** | 0:08 to 0:28 | Chirp gap puzzle, `predict_distribution()`, SCM pretraining, proper scores, extrapolation limit, **Explore 1** | **Fig 1A, Table 1, Fig 1B, Fig 1C** |
+# | **2. `lazy` API & Grids** | 0:28 to 0:46 | Pinned `TabArena` / `CTR23` splits, 5-model `tabarena_houses` pool, `Grid` log transform *(Optional Skip A)*, **Explore 2** | **Table 2, Fig 2A to 2D, Table 3** |
+# | **3. Shift & Efficiency** | 0:46 to 1:05 | Sample-efficiency curve vs. GBT, covariate-shift diagnosis, 150-row in-context repair, **Explore 3** | **Fig 3A, Table 4, Fig 3B, Fig 3C** |
+# | **4. `lazy.interp`** | 1:05 to 1:27 | `houses` permutation/groups/`buildup`, five-question method guide, `concrete` LOCO/Shapley/IG/`explain_context`, **Explore 4** *(Skip B)* | **Fig 4A to 4F, Table 5** |
 # | **5. Optional DC1 Photo-$z$** | Post-workshop | Real LSST DESC DC1 photometric redshifts (`RUN_DC1 = False`, ~1 GB Zenodo download) | `diagnostic_panel`, biased-split repair |
 # | **6. Recap & Day 2 Hook** | 1:27 to 1:30 | Core takeaways, API cheat sheet, and Day 2 multimodal preview | Reference summary |
 #
@@ -73,7 +73,10 @@
 # live run in roughly 1 to 2 minutes of GPU model compute once model weights are
 # cached on first use. On Colab, Jupytext uncomments the `%pip install` line
 # automatically during `.ipynb` conversion so `lazy-tfm` installs with the
-# `tabpfn` and `tabicl` backends.
+# `tabpfn` and `tabicl` backends (pinning `scikit-learn<1.10` for `tabpfn`
+# compatibility). If you re-run Cell 1 after editing it or hitting a setup
+# error, select *Runtime -> Restart session* so updated environment variables
+# and packages take effect cleanly.
 
 # %% Install lazy-tfm and backends on Colab
 import os
@@ -84,7 +87,7 @@ os.environ["SCIPY_ARRAY_API"] = "1"
 
 if "google.colab" in sys.modules:
     # Jupytext uncomments %pip automatically when converting to .ipynb.
-    # %pip install -q 'lazy-tfm[tabpfn,tabicl] @ git+https://github.com/biprateep/lazy-tfm'
+    # %pip install -q 'scikit-learn<1.10' 'lazy-tfm[tabpfn,tabicl] @ git+https://github.com/biprateep/lazy-tfm'
     pass
 
 # %% Imports, seed, and hardware diagnostics
@@ -106,11 +109,14 @@ import matplotlib.pyplot as plt
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
+import sklearn
 from sklearn import ensemble
 from sklearn import gaussian_process
 from sklearn import linear_model
 from sklearn import pipeline
 from sklearn import preprocessing
+import tabpfn
+from tabpfn import utils as tabpfn_utils
 import torch
 
 SEED = 42  # Shared deterministic seed across splits, models, and draws.
@@ -134,8 +140,16 @@ device_name = (
     if torch.cuda.is_available()
     else "CPU (switch Colab runtime to T4 GPU if available)"
 )
-print(f"lazy {lazy.__version__} | device: {device_name}")
-print(f"Registered backends: {', '.join(lazy.list_estimators())}")
+print(
+    f"lazy {lazy.__version__} | sklearn {sklearn.__version__} | "
+    f"tabpfn {tabpfn.__version__} | device: {device_name}"
+)
+print(
+    "TabPFN infer_devices bound:",
+    hasattr(tabpfn_utils, "infer_devices"),
+    "| Registered backends:",
+    ", ".join(lazy.list_estimators()),
+)
 
 # %% [markdown]
 # Helper functions package metric summaries, table rendering, safe CUDA memory
@@ -270,17 +284,24 @@ def _plot_chirp_slice(
     estimates: Mapping[str, npt.NDArray[np.float64]],
     row_idx: int,
     title_text: str,
+    y_bounds: tuple[float, float],
 ) -> None:
-    """Plots a single 1-D conditional density slice with point summaries."""
-    ax_slice.plot(centers, pdf_row, color="#0072B2", lw=1.8)
-    ax_slice.fill_between(centers, pdf_row, color="#0072B2", alpha=0.18)
-    styles = [("mean", "--", "#E69F00"), ("median", "-.", "#CC79A7")]
-    styles.append(("mode", ":", "#000000"))
+    """Plots a single 1-D conditional density slice inside active y bounds."""
+    keep = (centers >= y_bounds[0]) & (centers <= y_bounds[1])
+    c_win, p_win = centers[keep], pdf_row[keep]
+    ax_slice.plot(c_win, p_win, color="#0072B2", lw=1.8)
+    ax_slice.fill_between(c_win, p_win, color="#0072B2", alpha=0.18)
+    styles = [
+        ("mean", "--", "#E69F00"),
+        ("median", "-.", "#CC79A7"),
+        ("mode", ":", "#000000"),
+    ]
     for name, linestyle, color in styles:
         val = float(estimates[name][row_idx])
         ax_slice.axvline(
             val, color=color, ls=linestyle, lw=1.5, label=f"{name}: {val:.2f}"
         )
+    ax_slice.set_xlim(*y_bounds)
     ax_slice.set_title(title_text, fontsize=10)
     ax_slice.set_xlabel("$y$")
     ax_slice.set_ylabel("$p(y \\mid x)$")
@@ -291,21 +312,23 @@ def _plot_chirp_field(
     ax_field: plt.Axes,
     fig: plt.Figure,
     x_values: npt.ArrayLike,
-    centers: npt.ArrayLike,
+    centers: npt.NDArray[np.float64],
     pdfs: npt.NDArray[np.float64],
     train_x: pd.DataFrame,
     train_y: npt.ArrayLike,
     dense_x: float,
     gap_mid: float,
+    y_bounds: tuple[float, float],
 ) -> None:
     """Plots the 2-D TFM density heatmap and context points on the chirp."""
+    keep = (centers >= y_bounds[0]) & (centers <= y_bounds[1])
     mesh = ax_field.pcolormesh(
-        x_values, centers, pdfs.T,
+        x_values, centers[keep], pdfs[:, keep].T,
         shading="auto", cmap="magma", rasterized=True,
     )
     ax_field.plot(
         train_x["x"], train_y, ".", ms=2.4, color="white",
-        alpha=0.6, label="Context",
+        alpha=0.65, label="Context",
     )
     ax_field.axvline(
         dense_x, color="#56B4E9", ls="--", lw=1.2, label="Dense slice"
@@ -313,6 +336,7 @@ def _plot_chirp_field(
     ax_field.axvline(
         gap_mid, color="#009E73", ls="--", lw=1.2, label="Gap slice"
     )
+    ax_field.set_ylim(*y_bounds)
     ax_field.set_ylabel("$y$")
     ax_field.set_title("TabPFN predictive density $p(y \\mid x)$ on chirp")
     fig.colorbar(mesh, ax=ax_field, label="$p(y \\mid x)$")
@@ -383,12 +407,14 @@ def plot_chirp_overview(
     idx_dense = int(np.argmin(np.abs(x_sweep["x"] - dense_x)))
     idx_gap = int(np.argmin(np.abs(x_sweep["x"] - gap_mid)))
 
+    y_arr = np.asarray(train_y, dtype=np.float64)
+    y_bounds = (float(y_arr.min()) - 1.2, float(y_arr.max()) + 1.2)
     fig = plt.figure(figsize=(9.5, 7.6), layout="constrained")
     gs = fig.add_gridspec(3, 2, height_ratios=[1.15, 1.15, 0.9])
     ax0 = fig.add_subplot(gs[0, :])
     _plot_chirp_field(
         ax0, fig, x_sweep["x"], grid.centers, pdfs,
-        train_x, train_y, dense_x, gap_mid,
+        train_x, train_y, dense_x, gap_mid, y_bounds,
     )
     ax1 = fig.add_subplot(gs[1, :], sharex=ax0)
     _plot_chirp_comparison(
@@ -397,27 +423,29 @@ def plot_chirp_overview(
     )
     _plot_chirp_slice(
         fig.add_subplot(gs[2, 0]), grid.centers, pdfs[idx_dense], pts_all,
-        idx_dense, f"Dense context slice ($x={dense_x:.2f}$)",
+        idx_dense, f"Dense context slice ($x={dense_x:.2f}$)", y_bounds,
     )
     _plot_chirp_slice(
         fig.add_subplot(gs[2, 1]), grid.centers, pdfs[idx_gap], pts_all,
-        idx_gap, f"Middle information gap ($x={gap_mid:.2f}$)",
+        idx_gap, f"Middle information gap ($x={gap_mid:.2f}$)", y_bounds,
     )
     plt.show()
 
 
 def plot_chirp_extrapolation(
     x_vals: npt.ArrayLike,
-    centers: npt.ArrayLike,
+    centers: npt.NDArray[np.float64],
     pdfs_extrap: npt.NDArray[np.float64],
     med_extrap: npt.NDArray[np.float64],
     lo95_e: npt.NDArray[np.float64],
     hi95_e: npt.NDArray[np.float64],
+    y_bounds: tuple[float, float] = (-5.2, 5.2),
 ) -> None:
     """Plots TFM density degradation outside the [0, 10] context support."""
+    keep = (centers >= y_bounds[0]) & (centers <= y_bounds[1])
     fig, ax = plt.subplots(figsize=(9.0, 3.4), layout="constrained")
     mesh = ax.pcolormesh(
-        x_vals, centers, pdfs_extrap.T,
+        x_vals, centers[keep], pdfs_extrap[:, keep].T,
         shading="auto", cmap="magma", rasterized=True,
     )
     ax.plot(x_vals, med_extrap, color="#56B4E9", lw=1.6, label="Median")
@@ -429,6 +457,7 @@ def plot_chirp_extrapolation(
     ax.axvspan(10.0, 12.5, color="gray", alpha=0.28)
     ax.axvline(0.0, color="white", ls=":", lw=1.0)
     ax.axvline(10.0, color="white", ls=":", lw=1.0)
+    ax.set_ylim(*y_bounds)
     ax.set_xlabel("$x$ (context spans $[0, 10]$)")
     ax.set_ylabel("$y$")
     ax.set_title("Extrapolation outside context support flattens predictions")
@@ -524,6 +553,243 @@ def plot_shift_repair(
     ax_err.legend(fontsize=8, frameon=False)
     plt.show()
 
+
+def plot_distractor_impact(
+    ex_df: pd.DataFrame,
+    grid: lazy.Grid,
+    pdf_clean: npt.NDArray[np.float64],
+    pdf_noisy: npt.NDArray[np.float64],
+    y_true: npt.ArrayLike,
+    row_idx: int = 0,
+) -> None:
+    """Plots metric degradation and a sample PDF under distractor noise."""
+    fig, (ax_bar, ax_pdf) = plt.subplots(
+        1, 2, figsize=(9.4, 3.3), layout="constrained"
+    )
+    x_pos = np.arange(2)
+    width = 0.34
+    labels = list(ex_df.index)
+    ax_bar.bar(
+        x_pos - width / 2, [ex_df.iloc[0]["crps"], ex_df.iloc[0]["rmse"]],
+        width, color="#0072B2", label=labels[0],
+    )
+    ax_bar.bar(
+        x_pos + width / 2, [ex_df.iloc[1]["crps"], ex_df.iloc[1]["rmse"]],
+        width, color="#D55E00", label=labels[1],
+    )
+    ax_bar.set_xticks(x_pos, ["CRPS", "RMSE"])
+    ax_bar.set_ylabel("Score (lower is better)")
+    ax_bar.set_title("Distractor impact on chirp accuracy")
+    ax_bar.legend(fontsize=8, frameon=False)
+
+    truth_val = float(np.asarray(y_true)[row_idx])
+    y_bounds = (float(np.min(y_true)) - 1.5, float(np.max(y_true)) + 1.5)
+    keep = (grid.centers >= y_bounds[0]) & (grid.centers <= y_bounds[1])
+    c_win = grid.centers[keep]
+    ax_pdf.plot(
+        c_win, pdf_clean[row_idx, keep], color="#0072B2", lw=1.8,
+        label=labels[0],
+    )
+    ax_pdf.plot(
+        c_win, pdf_noisy[row_idx, keep], color="#D55E00", ls="--", lw=1.6,
+        label=labels[1],
+    )
+    ax_pdf.axvline(
+        truth_val, color="black", ls=":", lw=1.3, label=f"Truth={truth_val:.2f}"
+    )
+    ax_pdf.set_xlim(*y_bounds)
+    ax_pdf.set_xlabel("$y$")
+    ax_pdf.set_ylabel("$p(y \\mid x)$")
+    ax_pdf.set_title(f"Gap row {row_idx} conditional density")
+    ax_pdf.legend(fontsize=8, frameon=False)
+    plt.show()
+
+
+def plot_houses_benchmark(rows_df: pd.DataFrame) -> None:
+    """Plots 5-model RMSE alongside 3-TFM CRPS on tabarena_houses."""
+    fig, (ax_rmse, ax_crps) = plt.subplots(
+        1, 2, figsize=(9.6, 3.2), layout="constrained"
+    )
+    names = list(rows_df.index)
+    colors = [
+        "gray" if np.isnan(val) else "#0072B2" for val in rows_df["crps"]
+    ]
+    y_pos = np.arange(len(names))
+    ax_rmse.barh(y_pos, rows_df["rmse"], color=colors)
+    ax_rmse.set_yticks(y_pos, names)
+    ax_rmse.invert_yaxis()
+    ax_rmse.set_xlabel("RMSE (log USD, lower is better)")
+    ax_rmse.set_title("Point accuracy across all 5 models")
+
+    tfm_df = rows_df.dropna(subset=["crps"])
+    y_tfm = np.arange(len(tfm_df))
+    ax_crps.barh(
+        y_tfm, tfm_df["crps"], color=["#0072B2", "#009E73", "#56B4E9"]
+    )
+    ax_crps.set_yticks(y_tfm, tfm_df.index)
+    ax_crps.invert_yaxis()
+    ax_crps.set_xlabel("CRPS (log USD, lower is better)")
+    ax_crps.set_title("Full-density score across TFM backends")
+    plt.show()
+
+
+def plot_insurance_pdfs(
+    grid: lazy.Grid,
+    pdfs_lin: npt.NDArray[np.float64],
+    pdfs_log: npt.NDArray[np.float64],
+    y_true: npt.ArrayLike,
+    seed: int = 42,
+) -> None:
+    """Overlays linear and log-rebinned densities on six insurance queries."""
+    truth = np.asarray(y_true, dtype=np.float64)
+    pick_rng = np.random.default_rng(seed)
+    idx_draw = pick_rng.choice(len(truth), size=6, replace=False)
+    fig, axes = plt.subplots(2, 3, figsize=(10.2, 5.2), layout="constrained")
+    pairs = zip(axes.flat, idx_draw, strict=True)
+    for panel_i, (ax, row_i) in enumerate(pairs):
+        peak = np.maximum(pdfs_lin[row_i], pdfs_log[row_i])
+        active = grid.centers[peak >= 0.01 * float(peak.max())]
+        x_lo = min(float(active.min()), float(truth[row_i])) * 0.65
+        x_hi = max(float(active.max()), float(truth[row_i])) * 1.45
+        ax.plot(
+            grid.centers, pdfs_lin[row_i], color="#0072B2", lw=1.6,
+            label="Linear fit",
+        )
+        ax.plot(
+            grid.centers, pdfs_log[row_i], color="#D55E00", ls="--", lw=1.5,
+            label="Log fit (rebinned)",
+        )
+        ax.axvline(
+            truth[row_i], color="black", ls=":", lw=1.2,
+            label=f"True=${truth[row_i]:,.0f}",
+        )
+        ax.set_xscale("log")
+        ax.set_xlim(
+            max(float(grid.edges[0]), x_lo), min(float(grid.edges[-1]), x_hi)
+        )
+        ax.set_title(f"Test policy {row_i}", fontsize=9)
+        if panel_i >= 3:
+            ax.set_xlabel("Medical charges (USD)")
+        if panel_i % 3 == 0:
+            ax.set_ylabel("Linear density $p(y \\mid x)$")
+        ax.legend(fontsize=7, frameon=False)
+    fig.suptitle(
+        "Linear vs. mass-conserving log-space PDFs on insurance", fontsize=11
+    )
+    plt.show()
+
+
+def plot_fold_comparison(
+    split_df: pd.DataFrame,
+    task_name: str,
+    backend: str,
+) -> None:
+    """Plots per-fold TFM vs. GBT RMSE across pinned OpenML splits."""
+    fig, ax = plt.subplots(figsize=(6.4, 3.2), layout="constrained")
+    folds = split_df["fold"].to_numpy()
+    width = 0.34
+    ax.bar(
+        folds - width / 2, split_df["tfm_rmse"], width,
+        color="#0072B2", label=f"{backend} RMSE",
+    )
+    ax.bar(
+        folds + width / 2, split_df["gbt_rmse"], width,
+        color="#D55E00", label="HistGBT RMSE",
+    )
+    ax.axhline(
+        float(split_df["tfm_rmse"].mean()), color="#0072B2", ls="--", lw=1.1
+    )
+    ax.axhline(
+        float(split_df["gbt_rmse"].mean()), color="#D55E00", ls=":", lw=1.1
+    )
+    ax.set_xticks(folds, [f"Fold {int(f)}" for f in folds])
+    ax.set_ylabel("RMSE (lower is better)")
+    ax.set_title(f"{task_name}: fold-to-fold RMSE comparison")
+    ax.legend(fontsize=8, frameon=False)
+    plt.show()
+
+
+def plot_calibration_sweep(
+    sweep_df: pd.DataFrame,
+    pit_before: npt.ArrayLike,
+    pit_after: npt.ArrayLike,
+    cal_n: int,
+    shift_col: str,
+) -> None:
+    """Plots PIT KS and 68% coverage across calibration sample sizes."""
+    fig, (ax_sw, ax_pit) = plt.subplots(
+        1, 2, figsize=(9.4, 3.3), layout="constrained"
+    )
+    cal_counts = sweep_df.index.to_numpy()
+    ax_sw.plot(
+        cal_counts, sweep_df["pit_ks"], "o-", color="#0072B2", lw=1.8,
+        label="PIT KS (lower is better)",
+    )
+    ax_sw.plot(
+        cal_counts, sweep_df["cov_68"], "s--", color="#D55E00", lw=1.6,
+        label="Empirical 68% coverage",
+    )
+    ax_sw.axhline(0.68, color="black", ls=":", lw=1.0, label="Nominal 0.68")
+    ax_sw.set_xlabel("Calibration rows added")
+    ax_sw.set_ylabel("Metric value")
+    ax_sw.set_title(f"Calibration recovery under {shift_col} shift")
+    ax_sw.legend(fontsize=8, frameon=False)
+
+    plotting.plot_pit(pit_before, ax=ax_pit, label="0 cal rows")
+    plotting.plot_pit(pit_after, ax=ax_pit, label=f"+ {cal_n} cal rows")
+    ax_pit.set_title("PIT distribution before vs. after")
+    ax_pit.legend(fontsize=8, frameon=False)
+    plt.show()
+
+
+def plot_method_comparison(comp_df: pd.DataFrame) -> None:
+    """Plots grouped CRPS attributions across four lazy.interp methods."""
+    methods = [
+        ("perm_crps", "Permutation", "#0072B2"),
+        ("loco_crps", "LOCO", "#009E73"),
+        ("shap_crps", "Shapley", "#D55E00"),
+        ("ig_crps", "Integrated gradients", "#CC79A7"),
+    ]
+    n_feats = len(comp_df)
+    y_pos = np.arange(n_feats)
+    height = 0.19
+    fig, ax = plt.subplots(figsize=(8.4, 4.3), layout="constrained")
+    for idx, (col, label, color) in enumerate(methods):
+        offset = (idx - 1.5) * height
+        ax.barh(
+            y_pos + offset, comp_df[col], height, color=color, label=label
+        )
+    ax.axvline(0.0, color="black", ls="--", lw=0.9)
+    ax.set_yticks(y_pos, comp_df.index)
+    ax.invert_yaxis()
+    ax.set_xlabel("CRPS attribution (-delta loss, positive helps)")
+    ax.set_title("Four attribution methods on concrete compressive strength")
+    ax.legend(ncol=2, fontsize=8, frameon=False)
+    plt.show()
+
+
+def plot_regime_importance(regime_df: pd.DataFrame, age_cut: float) -> None:
+    """Plots young vs. mature concrete CRPS importance side by side."""
+    cols = list(regime_df.columns)
+    y_pos = np.arange(len(regime_df))
+    height = 0.36
+    fig, ax = plt.subplots(figsize=(7.8, 3.8), layout="constrained")
+    ax.barh(
+        y_pos - height / 2, regime_df[cols[0]], height,
+        color="#56B4E9", label=f"Young (<= {age_cut:.0f} d)",
+    )
+    ax.barh(
+        y_pos + height / 2, regime_df[cols[1]], height,
+        color="#0072B2", label=f"Mature (> {age_cut:.0f} d)",
+    )
+    ax.axvline(0.0, color="black", ls="--", lw=0.9)
+    ax.set_yticks(y_pos, regime_df.index)
+    ax.invert_yaxis()
+    ax.set_xlabel("CRPS importance (positive helps)")
+    ax.set_title("Concrete curing-regime shift across ingredients")
+    ax.legend(fontsize=8, frameon=False)
+    plt.show()
+
 # %% [markdown]
 # ---
 # ## 1. How In-Context Tabular Inference Works (The Chirp Puzzle)
@@ -546,7 +812,7 @@ def plot_shift_repair(
 # %% Load the chirp dataset and fit TabPFN, GP, and GBT
 X_train, X_test, y_train, y_test = datasets.load_dataset(
     "chirp", split=True, return_X_y=True,
-    n_samples=1_000, noise=0.2, n_gaps=3, gap_width=0.04, random_state=SEED,
+    n_samples=1_000, noise=0.2, n_gaps=3, gap_width=0.14, random_state=SEED,
 )
 print(f"{len(X_train)} context rows | {len(X_test)} held-out rows inside gaps")
 
@@ -598,8 +864,8 @@ print(
 #   piecewise-constant steps against the black star test targets.
 # - **Bottom panels (1-D conditional slices):** In a dense region ($x = 4.20$,
 #   left), `mean` (amber dashed), `median` (purple dash-dot), and `mode` (black
-#   dotted) nearly coincide. Inside the middle gap ($x \approx 3.4$, right),
-#   bimodal density separates the mean and median from the sharp peak modes.
+#   dotted) nearly coincide. Inside the middle gap ($x \approx 4.9$, right),
+#   multimodal density separates the mean and median from the sharp peak mode.
 
 # %% Extract full distributions in one pass and render Fig 1A
 x_sweep = pd.DataFrame({"x": np.linspace(0.0, 10.0, 400)})
@@ -731,6 +997,7 @@ lo95_e, hi95_e = dist_extrap.interval(0.95).T
 plot_chirp_extrapolation(
     x_extrap["x"], tfm_chirp.grid_.centers,
     pdfs_extrap, med_extrap, lo95_e, hi95_e,
+    (float(y_train.min()) - 1.5, float(y_train.max()) + 1.5),
 )
 
 # %% [markdown]
@@ -743,7 +1010,9 @@ plot_chirp_extrapolation(
 #   `EX_N_DISTRACTORS`. The cell prints both the clean `d=1` baseline and the
 #   noisy `d=1+EX_N_DISTRACTORS` table side by side.
 # - **Check:** How much does `crps` or `cde_loss` degrade when 89% of the
-#   columns are uninformative Gaussian noise?
+#   columns are uninformative Gaussian noise? Figure 1C plots both metrics and
+#   overlaid gap-row conditional densities for the clean (`#0072B2` solid) vs.
+#   noisy (`#D55E00` dashed) context fits.
 
 # %% Explore 1: chirp noise, gaps, and irrelevant columns
 EX_NOISE = 0.05
@@ -753,9 +1022,11 @@ EX_N_DISTRACTORS = 8  # Appends pure Gaussian noise columns beside x.
 ex_rng = np.random.default_rng(SEED)
 x_tr_ex, x_te_ex, y_tr_ex, y_te_ex = datasets.load_dataset(
     "chirp", split=True, return_X_y=True, n_samples=1_000,
-    noise=EX_NOISE, n_gaps=EX_N_GAPS, random_state=SEED,
+    noise=EX_NOISE, n_gaps=EX_N_GAPS, gap_width=0.14, random_state=SEED,
 )
 ex_rows = []
+ex_pdfs = {}
+ex_grid = None
 for n_noise in (0, EX_N_DISTRACTORS):
     x_tr_run, x_te_run = x_tr_ex.copy(), x_te_ex.copy()
     if n_noise > 0:
@@ -765,12 +1036,21 @@ for n_noise in (0, EX_N_DISTRACTORS):
     m_ex = lazy.LazyModel("tabpfn", random_state=SEED).fit(
         x_tr_run, y_tr_ex
     )
+    dist_ex = m_ex.predict_distribution(x_te_run)
+    ex_grid = m_ex.grid_
     row_ex, _ = score_distribution(
-        m_ex.predict_distribution(x_te_run), m_ex.grid_, y_te_ex,
+        dist_ex, ex_grid, y_te_ex,
         f"d={x_tr_run.shape[1]} ({n_noise} noise)", point="median",
     )
     ex_rows.append(row_ex)
-show_table(pd.DataFrame(ex_rows).set_index("model"), decimals=4)
+    ex_pdfs[n_noise] = dist_ex.on_grid(ex_grid)
+
+ex_df = pd.DataFrame(ex_rows).set_index("model")
+show_table(ex_df, decimals=4)
+plot_distractor_impact(
+    ex_df, ex_grid, ex_pdfs[0], ex_pdfs[EX_N_DISTRACTORS],
+    y_te_ex, row_idx=len(y_te_ex) // 2,
+)
 
 # %% [markdown]
 # ---
@@ -866,11 +1146,14 @@ for label, base_clf in [
         "cov_95": np.nan, "pit_ks": np.nan,
     })
 
-show_table(pd.DataFrame(rows_h).set_index("model"), decimals=4)
+df_h = pd.DataFrame(rows_h).set_index("model")
+show_table(df_h, decimals=4)
+plot_houses_benchmark(df_h)
 
 # %% [markdown]
-# The calibration trio (Figure 2A) reads from the cached `pit_h` values without
-# running any extra GPU passes:
+# Figure 2A compares point RMSE across all five estimators alongside full-density
+# CRPS across the three TFM runs, while the calibration trio (Figure 2B) reads
+# directly from the cached `pit_h` values without running extra GPU passes:
 #
 # - **Left (PIT histogram):** Well-calibrated PDFs produce bars near the
 #   dashed uniform reference density $1.0$.
@@ -880,7 +1163,7 @@ show_table(pd.DataFrame(rows_h).set_index("model"), decimals=4)
 # - **Right (Coverage curve):** The coverage curve compares nominal credible
 #   levels ($10\%$ to $99\%$) against empirical containment fractions.
 
-# %% Render calibration trio for TabPFN, TabICL, and their geometric pool (Fig 2A)
+# %% Render calibration trio for TabPFN, TabICL, and their geometric pool (Fig 2B)
 plot_calibration_trio(pit_h)
 
 # %% [markdown]
@@ -916,10 +1199,11 @@ plot_calibration_trio(pit_h)
 # mass on any grid.
 #
 # We now compare linear and log-space TabPFN fits on a shared log-spaced
-# histogram grid spanning the observed charge range (`Table 3`), and inspect six
-# individual test PDFs from the linear fit using `point="median"` (`Figure 2B`).
+# histogram grid spanning the observed charge range (`Table 3`), and overlay
+# `Linear fit` (`#0072B2` solid) against `Log fit (rebinned)` (`#D55E00` dashed)
+# on six held-out policies using `point="median"` (`Figure 2C`).
 
-# %% Compare linear vs exact log-space grid on bimodal insurance charges (Table 3, Fig 2B)
+# %% Compare linear vs exact log-space grid on bimodal insurance charges (Table 3, Fig 2C)
 ins_train, ins_test = datasets.load_dataset(
     "tabarena_healthcare_insurance_expenses", split=True, fold=0
 )
@@ -952,15 +1236,9 @@ ins_comp = pd.concat([
 ])[["point_estimate", "cde_loss", "crps", "nll", "pit_ks", "pit_ks_pvalue"]]
 show_table(ins_comp, decimals=4)
 
-axes_ins = plotting.plot_pdfs(
-    grid_ins_y, pdfs_ins_lin, y_true=ins_test.y, n_objects=6, random_state=SEED
+plot_insurance_pdfs(
+    grid_ins_y, pdfs_ins_lin, pdfs_ins_from_log, ins_test.y, SEED
 )
-for ax in axes_ins:
-    if ax.get_xlabel():
-        ax.set_xlabel("Annual medical charges (USD)")
-    if ax.get_subplotspec().is_first_col():
-        ax.set_ylabel("Density")
-plt.show()
 
 # %% [markdown]
 # **Explore 2 (5 min): Multi-Split Variance Across OpenML Folds**
@@ -971,7 +1249,7 @@ plt.show()
 #   `"ctr23_energy_efficiency"`), swap `EX_BACKEND` between `"tabpfn"` and
 #   `"tabicl"`, and run across `EX_N_SPLITS = 3` folds.
 # - **Check:** Compare the mean and standard deviation across folds for both
-#   RMSE and CRPS.
+#   RMSE and CRPS, plus the paired fold-by-fold RMSE chart (`Figure 2D`).
 
 # %% Explore 2: multi-split benchmark across pinned OpenML folds
 EX_TASK = "tabarena_airfoil_self_noise"  # Try "ctr23_energy_efficiency".
@@ -998,7 +1276,9 @@ for fold_idx in range(EX_N_SPLITS):
         "tfm_crps": row_f["crps"], "tfm_cov68": row_f["cov_68"],
     })
 
-show_table(pd.DataFrame(split_rows).set_index("fold").agg(["mean", "std"]), 4)
+split_df = pd.DataFrame(split_rows)
+show_table(split_df.set_index("fold").agg(["mean", "std"]), 4)
+plot_fold_comparison(split_df, EX_TASK, EX_BACKEND)
 
 # %% [markdown]
 # ---
@@ -1103,7 +1383,7 @@ plot_shift_repair(
 # - **Edit & Run:** Change `EX_CAL_N` (`25`, `150`, `400`) or swap
 #   `EX_SHIFT_COL` between `"MedianIncome"` and `"Latitude"`.
 # - **Check:** Watch `pit_ks` and `cov_68` move toward nominal calibration as
-#   `EX_CAL_N` grows.
+#   `EX_CAL_N` grows across `0`, `25`, and `EX_CAL_N` (`Figure 3C`).
 
 # %% Explore 3: calibration repair sensitivity across shift column and sample count
 EX_SHIFT_COL = "MedianIncome"  # Try "Latitude" for north-to-south shift.
@@ -1117,18 +1397,29 @@ x_b_ex = train_h.X[in_mask].iloc[:2_000]
 y_b_ex = train_h.y[in_mask][:2_000]
 x_t_ex = test_h.X[out_te].iloc[:2_000]
 y_t_ex = test_h.y[out_te][:2_000]
-x_c_ex = train_h.X[~in_mask].iloc[:EX_CAL_N]
-y_c_ex = train_h.y[~in_mask][:EX_CAL_N]
 
-m_ex_rep = lazy.LazyModel("tabpfn", n_estimators=4, random_state=SEED).fit(
-    pd.concat([x_b_ex, x_c_ex], ignore_index=True),
-    np.concatenate([y_b_ex, y_c_ex]),
+sweep_rows = []
+pit_ex_by_n = {}
+for cal_count in sorted({0, 25, EX_CAL_N}):
+    x_c_ex = train_h.X[~in_mask].iloc[:cal_count]
+    y_c_ex = train_h.y[~in_mask][:cal_count]
+    m_ex_rep = lazy.LazyModel("tabpfn", n_estimators=4, random_state=SEED).fit(
+        pd.concat([x_b_ex, x_c_ex], ignore_index=True),
+        np.concatenate([y_b_ex, y_c_ex]),
+    )
+    row_ex_rep, pit_ex_vals = score_distribution(
+        m_ex_rep.predict_distribution(x_t_ex), m_ex_rep.grid_, y_t_ex,
+        f"{EX_SHIFT_COL} + {cal_count} cal",
+    )
+    row_ex_rep["cal_rows"] = cal_count
+    sweep_rows.append(row_ex_rep)
+    pit_ex_by_n[cal_count] = pit_ex_vals
+
+sweep_df = pd.DataFrame(sweep_rows).set_index("cal_rows")
+show_table(sweep_df, decimals=4)
+plot_calibration_sweep(
+    sweep_df, pit_ex_by_n[0], pit_ex_by_n[EX_CAL_N], EX_CAL_N, EX_SHIFT_COL
 )
-row_ex_rep, _ = score_distribution(
-    m_ex_rep.predict_distribution(x_t_ex), m_ex_rep.grid_, y_t_ex,
-    f"{EX_SHIFT_COL} + {EX_CAL_N} cal",
-)
-show_table(pd.DataFrame([row_ex_rep]).set_index("model"), decimals=4)
 
 # %% [markdown]
 # ---
@@ -1183,6 +1474,8 @@ group_h = interp.explain(
 )
 print("Grouped permutation importance (signed=False shows |mean| impact):")
 show_table(group_h.importance(signed=False), decimals=4)
+group_plot = group_h.plot(["crps", "nll"], uncertainty="bootstrap")
+plt.show()
 
 # %% [markdown]
 # Permutation breaks correlations across features (for example shuffling
@@ -1236,7 +1529,8 @@ plt.show()
 #   $\sum_{j=1}^p \phi_{ij} = v_i(F) - v_i(\varnothing)$ is verified via
 #   `explanation.sum_error` of shape `(n_metrics, n_rows)`.
 # - **Integrated gradients** integrates path derivatives from context column
-#   means $b$ to $x_i$ (`n_steps=128` by default):
+#   means $b$ to $x_i$ (`n_steps=128` by default; Riemann quadrature error
+#   falls as `n_steps` grows):
 #   $$\mathrm{IG}_{ij}(x_i; b) = (x_{ij} - b_j)\int_0^1 \frac{\partial v_i}{\partial x_j}\!\bigl(b + \alpha(x_i - b)\bigr)\,\mathrm{d}\alpha,$$
 #   where $\alpha \in [0, 1]$ parameterizes the linear interpolation path.
 #
@@ -1310,9 +1604,11 @@ comp_c = pd.DataFrame({
     "ig_mean_abs": ig_c.importance(signed=False)["mean"],
 }).sort_values("shap_crps", ascending=False)
 show_table(comp_c, decimals=3)
+plot_method_comparison(comp_c)
 
 # %% [markdown]
-# Figure 4C displays three views of the Shapley attributions across concrete
+# Figure 4C compares all four attribution methods side by side on CRPS, and
+# Figure 4D displays three views of the Shapley attributions across concrete
 # mixes:
 #
 # - **Global importance bars (`METRICS_C`):** Cement and curing age drive
@@ -1324,7 +1620,7 @@ show_table(comp_c, decimals=3)
 #   against curing age on a log axis exposes rapid early strength gain followed
 #   by a plateau past 28 days.
 
-# %% Plot Shapley bars, beeswarm, and nonlinear curing-age curve (Fig 4C)
+# %% Plot Shapley bars, beeswarm, and nonlinear curing-age curve (Fig 4D)
 shap_bar = shap_c.plot(METRICS_C)
 plt.show()
 
@@ -1348,7 +1644,7 @@ plt.show()
 # %% [markdown]
 # Finally, `interp.explain_context(..., method="gradient")` attributes query
 # predictions (`X_c_eval.iloc[:3]`) back to individual **training context
-# rows**. In Figure 4D, inspect:
+# rows**. In Figure 4E, inspect:
 #
 # - **Top-influential context table (`ctx_c.top`):** Lists the training mixes
 #   that shift query row `0`'s predicted mean most strongly.
@@ -1359,7 +1655,7 @@ plt.show()
 #   we extend this exact diagnostic pattern to multimodal image-and-text row
 #   cards via `plot_row`.)
 
-# %% Attribute query predictions back to individual context rows (Fig 4D)
+# %% Attribute query predictions back to individual context rows (Fig 4E)
 ctx_c = interp.explain_context(
     smooth_c, X_c_eval.iloc[:3], y_c_eval[:3], c_train.X, c_train.y,
     metric=METRICS_C, method="gradient",
@@ -1384,7 +1680,7 @@ plt.show()
 #   `"loco"`, or change `EX_AGE_CUT` (`7`, `14`, `28` days; capped at 80 rows per
 #   regime so `"loco"` stays fast on T4).
 # - **Check:** Compare which concrete ingredients swap importance rankings
-#   between the two curing regimes.
+#   between the two curing regimes in Table 6 and Figure 4F.
 
 # %% Explore 4: compare feature importance for young vs mature concrete mixes
 EX_INTERP_METHOD = "permutation"  # Try "loco" for exact column refits.
@@ -1408,6 +1704,7 @@ regime_table = pd.DataFrame({
     f"crps (age > {EX_AGE_CUT:.0f}d)": expl_mature.importance()["crps"],
 }).sort_values(f"crps (age > {EX_AGE_CUT:.0f}d)", ascending=False)
 show_table(regime_table, decimals=3)
+plot_regime_importance(regime_table, EX_AGE_CUT)
 
 # %% [markdown]
 # ---
