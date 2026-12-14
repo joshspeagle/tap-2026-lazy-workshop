@@ -76,7 +76,11 @@
 # `tabpfn` and `tabicl` backends.
 
 # %% Install lazy-tfm and backends on Colab
+import os
 import sys
+
+# Required by TabPFN + scikit-learn before scipy or sklearn is imported.
+os.environ["SCIPY_ARRAY_API"] = "1"
 
 if "google.colab" in sys.modules:
     # Jupytext uncomments %pip automatically when converting to .ipynb.
