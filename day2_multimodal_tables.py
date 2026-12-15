@@ -75,9 +75,11 @@
 # live run cleanly while encoder disk caching keeps repeated ablations fast
 # (`scikit-learn<1.10` is pinned for `tabpfn 10.3.0` compatibility; first-time
 # checkpoint downloads fetch ~88 MB for DINOv2-small, ~134 MB for E5-small,
-# ~599 MB for CLIP in Explore 1, and ~60 MB for Zoobot). If you re-run Cell 1
-# after editing it or hitting a setup error, select *Runtime -> Restart session*
-# so environment variables and packages reload in a clean Python process.
+# ~599 MB for CLIP in Explore 1, and ~60 MB for Zoobot). If Colab prompts to
+# restart after `%pip` installs `scikit-learn<1.10`, or if you re-run Cell 1
+# after hitting a setup error, select *Runtime -> Restart session* and run
+# from the next cell (**Imports**) downward so `SCIPY_ARRAY_API=1` stays set
+# before `scipy` or `sklearn` load.
 
 # %% Install lazy-tfm with backends, encoders, and MulTaBench on Colab
 import os
@@ -92,6 +94,16 @@ if "google.colab" in sys.modules:
     pass
 
 # %% Imports, seed, and hardware diagnostics
+import os
+import sys
+
+if "scipy" in sys.modules and os.environ.get("SCIPY_ARRAY_API") != "1":
+    print(
+        "WARNING: scipy was already imported without SCIPY_ARRAY_API=1. "
+        "Select Runtime -> Restart session and re-run from this cell."
+    )
+os.environ["SCIPY_ARRAY_API"] = "1"
+
 from collections.abc import Mapping, Sequence
 import gc
 import time
@@ -157,8 +169,10 @@ print(
 # Helper functions share the same scoring convention (`cde_loss` lower is
 # better, matching Day 1), safe model cleanup (`release_models`), single-pass
 # `score_distribution`, and Okabe-Ito visualizations across all seven sections.
+# The helper cell below starts collapsed in Colab (click *Show code* to open).
 
-# %% Workshop display, scoring, and plotting helpers
+# %% Workshop display, scoring, and plotting helpers cellView="form"
+#@title Workshop display, scoring, and plotting helpers
 def rmse(y_pred: npt.ArrayLike, y_true: npt.ArrayLike) -> float:
     """Computes root-mean-square error in target units.
 
@@ -739,6 +753,160 @@ def plot_galaxy_stretches(
             ax_p.axis("off")
     plt.show()
 
+
+def has_poster_size(
+    path: object,
+    target_size: tuple[int, int] = (230, 345),
+) -> bool:
+    """Checks whether a poster file exists and matches target dimensions.
+
+    Args:
+        path: Poster path entry (or ``NaN``/``None`` if missing).
+        target_size: Expected ``(width, height)`` in pixels.
+
+    Returns:
+        ``True`` if the image exists and matches ``target_size``.
+    """
+    if pd.isna(path):
+        return False
+    with Image.open(str(path)) as img:
+        return img.size == target_size
+
+
+def run_multimodal_arm(
+    columns: dict[str, str],
+    x_ctx: pd.DataFrame,
+    y_ctx_arr: npt.ArrayLike,
+    x_qry: pd.DataFrame,
+    y_qry_arr: npt.ArrayLike,
+    modalities: Mapping[str, str],
+    *,
+    n_estimators: int = 4,
+    seed: int = 42,
+    **tabularizer_kwargs: object,
+) -> dict[str, float | str]:
+    """Fits a TabPFN pipeline on selected columns and scores queries once.
+
+    Args:
+        columns: Mapping ``column -> encoder`` passed to ``Tabularizer``.
+            Empty dict drops item columns and fits plain ``LazyModel``.
+        x_ctx: Context feature table.
+        y_ctx_arr: Context targets, shape (n_ctx,).
+        x_qry: Query feature table.
+        y_qry_arr: Query targets, shape (n_qry,).
+        modalities: Mapping of all registered multimodal column names.
+        n_estimators: TabPFN ensemble size.
+        seed: Random seed passed to ``Tabularizer`` and ``LazyModel``.
+        **tabularizer_kwargs: Extra arguments forwarded to ``Tabularizer``.
+
+    Returns:
+        Summary dictionary matching ``score_distribution`` columns.
+    """
+    unused = [col for col in modalities if col not in columns]
+    x_fit = x_ctx.drop(columns=unused).copy()
+    x_new = x_qry.drop(columns=unused).copy()
+
+    if columns:
+        est = lazy.make_pipeline(
+            lazy.Tabularizer(columns, random_state=seed, **tabularizer_kwargs),
+            lazy.LazyModel(
+                "tabpfn", n_estimators=n_estimators, random_state=seed
+            ),
+        )
+    else:
+        cat_cols = x_fit.select_dtypes(include=["object", "string"]).columns
+        x_fit = x_fit.astype({c: "category" for c in cat_cols})
+        x_new = x_new.astype({c: x_fit[c].dtype for c in cat_cols})
+        est = lazy.LazyModel(
+            "tabpfn", n_estimators=n_estimators, random_state=seed
+        )
+
+    t0 = time.perf_counter()
+    est.fit(x_fit, y_ctx_arr)
+    dist = est.predict_distribution(x_new)
+    elapsed = time.perf_counter() - t0
+    row, _ = score_distribution(
+        dist, estimator_grid(est), y_qry_arr, "arm",
+        elapsed_s=elapsed, point="median",
+    )
+    return row
+
+
+def plot_full_split_diagnostics(
+    y_true: npt.ArrayLike,
+    y_med: npt.ArrayLike,
+    pit_vals: npt.NDArray[np.float64],
+) -> None:
+    """Plots full-split median scatter, PIT histogram, and coverage curve."""
+    fig, (ax0, ax1, ax2) = plt.subplots(
+        1, 3, figsize=(11.2, 3.4), layout="constrained"
+    )
+    ax0.scatter(y_true, y_med, s=5, alpha=0.35, color="#0072B2")
+    plotting.one_to_one(ax0, 0.5, 5.0)
+    ax0.set_xlabel("True rating (stars)")
+    ax0.set_ylabel("Predicted median (stars)")
+    ax0.set_title("Median vs. truth")
+
+    plotting.plot_pit(pit_vals, ax=ax1)
+    ax1.set_title("PIT calibration")
+    plotting.plot_coverage(pit_vals, ax=ax2)
+    ax2.set_title("Empirical vs. nominal coverage")
+    plt.show()
+
+
+def benchmark_multabench_dataset(
+    dataset_name: str,
+    seed: int = 42,
+) -> tuple[pd.DataFrame, object, object]:
+    """Compares table-only vs. multimodal TabPFN on a MulTaBench split.
+
+    Args:
+        dataset_name: Registered ``multabench_*`` dataset identifier.
+        seed: Random seed passed to ``Tabularizer`` and ``LazyModel``.
+
+    Returns:
+        Tuple ``(summary_df, mm_pipe, test_ds)`` with indexed scores, the
+        fitted multimodal pipeline, and the loaded test dataset.
+    """
+    tr_ex, te_ex = datasets.load_dataset(dataset_name, split=True)
+    ex_items = dict(tr_ex.modalities)
+    x_tab_tr = tr_ex.X.drop(columns=list(ex_items)).select_dtypes(
+        exclude=["datetime", "datetimetz"]
+    ).copy()
+    x_tab_te = te_ex.X[x_tab_tr.columns].copy()
+    cat_cols = x_tab_tr.select_dtypes(include=["object", "string"]).columns
+    x_tab_tr = x_tab_tr.astype({c: "category" for c in cat_cols})
+    x_tab_te = x_tab_te.astype({c: x_tab_tr[c].dtype for c in cat_cols})
+
+    rows = []
+    if x_tab_tr.shape[1] > 0:
+        m_tab = lazy.LazyModel("tabpfn", n_estimators=4, random_state=seed)
+        m_tab.fit(x_tab_tr, tr_ex.y)
+        row_tab, _ = score_distribution(
+            m_tab.predict_distribution(x_tab_te),
+            estimator_grid(m_tab),
+            te_ex.y,
+            f"{dataset_name}: table",
+            point="median",
+        )
+        rows.append(row_tab)
+        del m_tab
+        free_gpu_memory()
+
+    mm_pipe = lazy.make_pipeline(
+        lazy.Tabularizer(ex_items, random_state=seed),
+        lazy.LazyModel("tabpfn", n_estimators=4, random_state=seed),
+    ).fit(tr_ex.X, tr_ex.y)
+    row_mm, _ = score_distribution(
+        mm_pipe.predict_distribution(te_ex.X),
+        estimator_grid(mm_pipe),
+        te_ex.y,
+        f"{dataset_name}: multimodal",
+        point="median",
+    )
+    rows.append(row_mm)
+    return pd.DataFrame(rows).set_index("model"), mm_pipe, te_ex
+
 # %% [markdown]
 # ---
 # ## 1. Multimodal Data and Exploring MulTaBench
@@ -1060,51 +1228,17 @@ show_posters(
 # `Figure 3A` (all scores follow Day 1's convention where lower `cde_loss`,
 # `crps`, `nll`, and `rmse` are better).
 
-# %% Fit and compare tabular, single-modality, classical, and neural arms (Table 1, Fig 3A)
+# %% Define single-pass modality evaluator and baseline column maps
 def evaluate_multimodal(
     columns: dict[str, str],
     n_estimators: int = 4,
     **tabularizer_kwargs: object,
 ) -> dict[str, float | str]:
-    """Fits a TabPFN pipeline on chosen item columns and scores queries once.
-
-    Args:
-        columns: Mapping ``column -> encoder`` passed to ``Tabularizer``.
-            Empty dict drops item columns and runs plain ``LazyModel``.
-        n_estimators: TabPFN ensemble size (default 4 for fast T4 ablations).
-        **tabularizer_kwargs: Extra arguments forwarded to ``Tabularizer``.
-
-    Returns:
-        Summary dictionary matching ``score_distribution`` columns.
-    """
-    unused = [col for col in MODALITIES if col not in columns]
-    x_fit = X_ctx.drop(columns=unused).copy()
-    x_new = X_qry.drop(columns=unused).copy()
-
-    if columns:
-        est = lazy.make_pipeline(
-            lazy.Tabularizer(columns, random_state=SEED, **tabularizer_kwargs),
-            lazy.LazyModel(
-                "tabpfn", n_estimators=n_estimators, random_state=SEED
-            ),
-        )
-    else:
-        cat_cols = x_fit.select_dtypes(include=["object", "string"]).columns
-        x_fit = x_fit.astype({c: "category" for c in cat_cols})
-        x_new = x_new.astype({c: x_fit[c].dtype for c in cat_cols})
-        est = lazy.LazyModel(
-            "tabpfn", n_estimators=n_estimators, random_state=SEED
-        )
-
-    t0 = time.perf_counter()
-    est.fit(x_fit, y_ctx)
-    dist = est.predict_distribution(x_new)
-    elapsed = time.perf_counter() - t0
-    row, _ = score_distribution(
-        dist, estimator_grid(est), y_qry, "arm",
-        elapsed_s=elapsed, point="median",
+    """Fits a TabPFN arm on selected item columns and scores queries once."""
+    return run_multimodal_arm(
+        columns, X_ctx, y_ctx, X_qry, y_qry, MODALITIES,
+        n_estimators=n_estimators, seed=SEED, **tabularizer_kwargs,
     )
-    return row
 
 
 text_cols = {c: kind for c, kind in MODALITIES.items() if kind == "text"}
@@ -1112,6 +1246,8 @@ classical_map = {
     c: ("text_hashing" if kind == "text" else "image_statistics")
     for c, kind in MODALITIES.items()
 }
+
+# %% Fit tabular, single-modality, classical, and neural arms (Table 1, Fig 3A)
 arms = {
     "table": {},
     "table + text": text_cols,
@@ -1185,16 +1321,16 @@ plot_budget_sweep(budget_df)
 #
 # Unsupervised PCA keeps directions of maximal variance across embeddings, which
 # need not correlate best with the target $y$. `encoders.AdaptiveReducer`
-# freezes both the pretrained encoders and the TFM weights, learning only a small
-# residual MLP on top of PCA projection $h = W[z, t] - c$:
+# freezes the centering offset $c$, pretrained encoders, and TFM weights,
+# initializes a block-sparse linear projection $W$ at PCA and residual weights
+# at $(B, b) = (0, 0)$ so step 0 equals exact PCA, and jointly optimizes
+# $\theta = (W, A, a, B, b)$ under Adam:
 #
-# $$f_\theta(z, t, m) = h + B \tanh(Ax + a) + b,$$
+# $$f_\theta(z, t, m) = (W[z, t] - c) + B \tanh(Ax + a) + b,$$
 #
 # where $x = [z, t, m]$ concatenates standardized embeddings $z$, standardized
-# tabular columns $t$, and a binary missingness mask $m \in \{0, 1\}^K$, and
-# $(A, a, B, b)$ are the hidden and output layer weights and biases.
-# Initializing $B = 0, b = 0$ ensures step 0 equals exact PCA (using shorthand
-# `reducer="mlp"` configures `AdaptiveReducer` with default hyperparameters).
+# tabular columns $t$, and a binary missingness mask $m \in \{0, 1\}^K$
+# (using shorthand `reducer="mlp"` selects default hyperparameters).
 # Inside `LazyPipeline.fit`, each Adam episode draws `query_size=256` training
 # queries $Q$ against cached support rows $S$ (`block_dropout=0.1` simulates
 # missing items) and minimizes the frozen TFM's proper score on $Q$ (NLL for
@@ -1207,7 +1343,7 @@ plot_budget_sweep(budget_df)
 # (`#0072B2` train, `#D55E00` validation, black dashed `best_step`) beside
 # held-out test CRPS bars (gray PCA-16 vs. teal Adaptive MLP).
 
-# %% Train an episodic AdaptiveReducer and inspect its validation curve (Fig 4B)
+# %% Fit PCA-16 baseline on the numeric-remainder slice
 pca_16_num = lazy.make_pipeline(
     lazy.Tabularizer(
         MODALITIES, n_columns=16, reducer="pca", random_state=SEED
@@ -1225,10 +1361,10 @@ row_pca16, _ = score_distribution(
     elapsed_s=time.perf_counter() - t0, point="median",
 )
 
+# %% Train episodic AdaptiveReducer and plot validation curve (Fig 4B)
 adaptive_pipe = lazy.make_pipeline(
     lazy.Tabularizer(
-        MODALITIES,
-        n_columns=16,
+        MODALITIES, n_columns=16,
         reducer=encoders.AdaptiveReducer(
             n_steps=40, validate_every=5, patience=4, random_state=SEED
         ),
@@ -1247,13 +1383,11 @@ row_mlp16, _ = score_distribution(
     f"Adaptive MLP (step {adaptive_pipe[0].best_step_})",
     elapsed_s=time.perf_counter() - t0, point="median",
 )
-
 comp_reducer_df = pd.DataFrame([row_pca16, row_mlp16]).set_index("model")
 show_table(comp_reducer_df, decimals=4)
 plot_reducer_history(
     pd.DataFrame(adaptive_pipe[0].history_),
-    adaptive_pipe[0].best_step_,
-    comp_reducer_df,
+    adaptive_pipe[0].best_step_, comp_reducer_df,
 )
 
 # %% [markdown]
@@ -1276,7 +1410,7 @@ plot_reducer_history(
 # one `predict_distribution()` call each (`Table 2`), check joint calibration
 # (`Figure 4C`), and inspect two zoomed test film PDFs (`Figure 4D`).
 
-# %% Compare geometric vs linear pooling without duplicate arm fits (Table 2, Fig 4C, 4D)
+# %% Fit classical + pretrained geometric and linear ensembles
 release_models(globals(), ["pca_16_num", "adaptive_pipe"])
 
 
@@ -1301,6 +1435,7 @@ ens_geo = build_pool("geometric").fit(X_ctx, y_ctx)
 ens_lin = build_pool("linear").fit(X_ctx, y_ctx)
 pipe_classical, pipe_pretrained = ens_geo.named_estimators_.values()
 
+# %% Score all four arms on a shared grid and plot PDFs (Table 2, Fig 4C, 4D)
 ens_rows, ens_pit, ens_pdfs = [], {}, {}
 common_grid = ens_geo.grid_
 film_idx = [0, 1]
@@ -1378,11 +1513,14 @@ plot_bag_tradeoff(bag_df)
 #   When the final `LazyModel` uses `transforms=("none",)` and
 #   `outlier_threshold=None` on numeric remainder columns, autograd propagates
 #   through TabPFN (cached constant context), PCA, DINOv2 pixel patches, and E5
-#   word tokens (`Figure 5B`). Because poster image dimensions vary across films,
-#   calling `explain(..., method="gradient")` **one row at a time**
-#   (`iloc[[demo_row]]`) preserves uniform shapes cleanly. Setting
-#   `through_encoders=False` in `explain_context` differentiates at cached
-#   embeddings rather than keeping thousands of raw posters in VRAM (`Figure 5C`).
+#   word tokens (`Figure 5B`). Because `image.Pretrained` builds its pixel-wise
+#   context-mean baseline over uniform image shapes (and Letterboxd mixes 15
+#   posters sized `(230, 344)` into 12,549 sized `(230, 345)`), we filter
+#   `X_ctx_grad` and `demo_row` to `(230, 345)` posters and call
+#   `explain(..., method="gradient")` **one row at a time** (`iloc[[demo_row]]`)
+#   to keep autograd VRAM small. Setting `through_encoders=False` in
+#   `explain_context` differentiates at cached embeddings rather than keeping
+#   thousands of raw context posters in VRAM (`Figure 5C`).
 
 # %% Reclaim VRAM, inspect stages, and attribute scores by modality (Fig 5A)
 release_models(
@@ -1431,11 +1569,12 @@ plt.show()
 #   ranks have zero gradient, so gradient attributions trace continuous values
 #   while exact leave-one-out (`method="loo"`) captures rank effects too.
 
-# %% Render a multimodal row attribution card and context neighbors (Fig 5B, 5C)
+# %% Fit differentiable multimodal pipeline on uniform-size posters
 release_models(globals(), ["base_pipe"])
 N_GRAD_CTX = 300
-X_ctx_grad = X_ctx_num.iloc[:N_GRAD_CTX].reset_index(drop=True)
-y_ctx_grad = y_ctx[:N_GRAD_CTX]
+uniform_ctx = X_ctx_num["poster"].map(has_poster_size).to_numpy()
+X_ctx_grad = X_ctx_num[uniform_ctx].iloc[:N_GRAD_CTX].reset_index(drop=True)
+y_ctx_grad = y_ctx[uniform_ctx][:N_GRAD_CTX]
 
 grad_pipe = lazy.make_pipeline(
     lazy.Tabularizer(MODALITIES, n_columns=30, random_state=SEED),
@@ -1445,14 +1584,23 @@ grad_pipe = lazy.make_pipeline(
     ),
 ).fit(X_ctx_grad, y_ctx_grad)
 
-all_present = X_qry_num[["poster", "name", "tagline", "themes"]].notna().all(
-    axis=1
+# %% Render end-to-end pixel and token attribution card (Fig 5B)
+uniform_qry = X_qry_num["poster"].map(has_poster_size).to_numpy()
+all_present = (
+    uniform_qry
+    & X_qry_num[["poster", "name", "tagline", "themes"]].notna().all(
+        axis=1
+    ).to_numpy()
 )
-fallback_present = X_qry_num[["poster", "name", "tagline"]].notna().all(axis=1)
+fallback_present = (
+    uniform_qry
+    & X_qry_num[["poster", "name", "tagline"]].notna().all(axis=1).to_numpy()
+)
 candidates = np.flatnonzero(
-    all_present if all_present.any() else fallback_present
+    all_present if all_present.any()
+    else (fallback_present if fallback_present.any() else uniform_qry)
 )
-demo_row = int(candidates[0]) if candidates.size > 0 else 0
+demo_row = int(candidates[0])
 pred_mean_demo = float(
     grad_pipe.predict(X_qry_num.iloc[[demo_row]], method="mean")[0]
 )
@@ -1460,44 +1608,27 @@ print(
     f"Explaining test row {demo_row}: {X_qry_num['name'].iloc[demo_row]!r} "
     f"(true={y_qry[demo_row]:.2f}*, pred_mean={pred_mean_demo:.2f}*)"
 )
-
 row_expl = interp.explain(
-    grad_pipe,
-    X_qry_num.iloc[[demo_row]],
-    y_qry[demo_row : demo_row + 1],
-    X_ctx_grad,
-    y_ctx_grad,
-    metric="mean",
-    method="gradient",
+    grad_pipe, X_qry_num.iloc[[demo_row]], y_qry[demo_row : demo_row + 1],
+    X_ctx_grad, y_ctx_grad, metric="mean", method="gradient",
 )
 card = plotting.plot_row(
-    row_expl,
-    0,
-    X=X_qry_num.iloc[[demo_row]],
-    model=grad_pipe,
-    patch=14,
+    row_expl, 0, X=X_qry_num.iloc[[demo_row]], model=grad_pipe, patch=14,
 )
 print(card.caption)
 show_table(card.summary, decimals=4)
 plt.show()
 free_gpu_memory()
 
+# %% Attribute query prediction to training context films (Fig 5C)
 ctx_expl = interp.explain_context(
-    grad_pipe,
-    X_qry_num.iloc[[demo_row]],
-    y_qry[demo_row : demo_row + 1],
-    X_ctx_grad,
-    y_ctx_grad,
-    metric="mean",
-    method="gradient",
+    grad_pipe, X_qry_num.iloc[[demo_row]], y_qry[demo_row : demo_row + 1],
+    X_ctx_grad, y_ctx_grad, metric="mean", method="gradient",
     through_encoders=False,
 )
 nb_plot = ctx_expl.plot_neighbors(
-    0,
-    X=X_qry_num.iloc[[demo_row]],
-    X_context=X_ctx_grad,
-    metric="mean",
-    columns=["poster", "name", "tagline", "date", "minute"],
+    0, X=X_qry_num.iloc[[demo_row]], X_context=X_ctx_grad,
+    metric="mean", columns=["poster", "name", "tagline", "date", "minute"],
     max_neighbors=3,
 )
 plt.show()
@@ -1515,7 +1646,7 @@ plt.show()
 # histogram, right empirical coverage), and inspect the four test films
 # receiving the widest 68% credible intervals (`Figure 6B`).
 
-# %% Single-pass full-split evaluation and widest-uncertainty films (Table 3, Fig 6A, 6B)
+# %% Fit full-split multimodal TabPFN and score 4,188 queries (Table 3)
 release_models(globals(), ["base_pipe", "grad_pipe"])
 
 final_pipe = lazy.make_pipeline(
@@ -1535,43 +1666,37 @@ row_full, pit_full = score_distribution(
     dist_full, grid_full, test.y, "Full multimodal TabPFN",
     elapsed_s=pred_s, point="median",
 )
-print(
-    f"Full split fit: {fit_s:.1f} s | "
-    f"single predict_distribution: {pred_s:.1f} s"
-)
+print(f"Full split fit: {fit_s:.1f} s | single pass: {pred_s:.1f} s")
 show_table(pd.DataFrame([row_full]).set_index("model"), decimals=4)
 
+# %% Plot full-split diagnostics, uncertain films, and reclaim VRAM (Fig 6A, 6B)
 pdfs_full = dist_full.on_grid(grid_full)
 med_full = metrics.grid_point_estimate(grid_full, pdfs_full, "median")
 lo_full, hi_full = dist_full.interval(0.68).T
 
-fig, (ax0, ax1, ax2) = plt.subplots(
-    1, 3, figsize=(11.2, 3.4), layout="constrained"
-)
-ax0.scatter(test.y, med_full, s=5, alpha=0.35, color="#0072B2")
-plotting.one_to_one(ax0, 0.5, 5.0)
-ax0.set_xlabel("True rating (stars)")
-ax0.set_ylabel("Predicted median (stars)")
-ax0.set_title("Median vs. truth")
-
-plotting.plot_pit(pit_full, ax=ax1)
-ax1.set_title("PIT calibration")
-plotting.plot_coverage(pit_full, ax=ax2)
-ax2.set_title("Empirical vs. nominal coverage")
-plt.show()
-
+plot_full_split_diagnostics(test.y, med_full, pit_full)
 plot_uncertain_films(test.X, test.y, grid_full, pdfs_full, lo_full, hi_full)
+release_models(globals(), ["final_pipe"])
 
 # %% [markdown]
 # ### 6B. Astronomy Bridge I: Dynamic Range on Galaxy Cutouts
 #
 # Why do frozen vision encoders work well out of the box on 8-bit posters yet
-# hit a precision ceiling around normalized median absolute deviation scatter
+# stall near **image-only** normalized median absolute deviation scatter
 # $\sigma_{\mathrm{NMAD}} = 1.4826\,\mathrm{median}(|e_i - \mathrm{median}(e_i)|) \approx 0.021$
 # to $0.027$ (where $e_i = (\hat{z}_i - z_i)/(1+z_i)$) on SDSS photometric
-# redshifts without a domain-trained encoder? Astronomical fluxes span orders of
-# magnitude between compact galaxy cores and faint outskirts, and redshift
-# depends directly on subtle multi-band color gradients.
+# redshifts without catalog photometry or a domain-trained encoder (compared
+# with $\approx 0.014$ combining frozen Zoobot with catalog colors and $\approx
+# 0.011$ with a trained CNN bottleneck on the same split)? Two separate
+# mechanisms limit frozen cutout embeddings:
+#
+# 1. **Global flux clipping (`stretch="context"`):** Astronomical fluxes span
+#    orders of magnitude between compact galaxy cores and faint outskirts, so
+#    shared percentile scaling clips bright cores and degrades core photometry.
+# 2. **Natural-image pretraining mismatch:** Even without clipping (`stretch="item"`,
+#    or unclipped DINOv2 near image-only $\sigma_{\mathrm{NMAD}} \approx 0.025$),
+#    generic encoders were never trained to preserve calibrated multi-band flux
+#    ratios and subtle color gradients.
 #
 # Inspect `lazy.image.Pretrained`'s two float-cutout scaling modes on 20
 # synthetic `64x64x3` $gri$ cutouts spanning three decades in flux (`Figure 6C`:
@@ -1645,7 +1770,7 @@ show_table(zoo_df.iloc[[0, 5, 10, 15, 19]], decimals=4)
 #    irregular MJD cadences and measurement errors for domain-specific feature
 #    engineering.
 
-# %% Optional PLAsTiCC DDF light-curve benchmark (toggle RUN_PLASTICC = True)
+# %% Optional PLAsTiCC DDF light-curve benchmark (off by default)
 release_models(globals(), ["final_pipe"])
 RUN_PLASTICC = False
 
@@ -1700,56 +1825,24 @@ if RUN_PLASTICC:
 #   modality (`text`/`image` vs. `tabular`) dominates `groups_by`.
 
 # %% Explore 3: benchmark another MulTaBench table and modality importance (Fig 6D)
+release_models(globals(), ["final_pipe", "m_tab_ex", "m_mm_ex"])
 EX_MTB_DATASET = "multabench_chocolate_bar_ratings"
 
-tr_ex, te_ex = datasets.load_dataset(EX_MTB_DATASET, split=True)
-ex_items = dict(tr_ex.modalities)
-ex_x_tab_tr = tr_ex.X.drop(columns=list(ex_items)).select_dtypes(
-    exclude=["datetime", "datetimetz"]
-).copy()
-ex_x_tab_te = te_ex.X[ex_x_tab_tr.columns].copy()
-ex_cat_cols = ex_x_tab_tr.select_dtypes(include=["object", "string"]).columns
-ex_x_tab_tr = ex_x_tab_tr.astype({c: "category" for c in ex_cat_cols})
-ex_x_tab_te = ex_x_tab_te.astype({c: ex_x_tab_tr[c].dtype for c in ex_cat_cols})
-
-ex_rows = []
-if ex_x_tab_tr.shape[1] > 0:
-    m_tab_ex = lazy.LazyModel(
-        "tabpfn", n_estimators=4, random_state=SEED
-    ).fit(ex_x_tab_tr, tr_ex.y)
-    row_ex_tab, _ = score_distribution(
-        m_tab_ex.predict_distribution(ex_x_tab_te),
-        estimator_grid(m_tab_ex), te_ex.y, f"{EX_MTB_DATASET}: table",
-        point="median",
-    )
-    ex_rows.append(row_ex_tab)
-    release_models(globals(), ["m_tab_ex"])
-
-m_mm_ex = lazy.make_pipeline(
-    lazy.Tabularizer(ex_items, random_state=SEED),
-    lazy.LazyModel("tabpfn", n_estimators=4, random_state=SEED),
-).fit(tr_ex.X, tr_ex.y)
-row_ex_mm, _ = score_distribution(
-    m_mm_ex.predict_distribution(te_ex.X),
-    estimator_grid(m_mm_ex), te_ex.y, f"{EX_MTB_DATASET}: multimodal",
-    point="median",
+ex_summary, m_mm_ex, te_ex = benchmark_multabench_dataset(
+    EX_MTB_DATASET, seed=SEED
 )
-ex_rows.append(row_ex_mm)
-show_table(pd.DataFrame(ex_rows).set_index("model"), decimals=4)
+show_table(ex_summary, decimals=4)
 
 ex_groups = interp.groups_by(m_mm_ex, te_ex.X, by="modality")
 ex_expl = interp.explain(
-    m_mm_ex,
-    te_ex.X.iloc[:300],
-    te_ex.y[:300],
-    metric=["crps", "nll"],
-    method="permutation",
-    groups=ex_groups,
-    random_state=SEED,
+    m_mm_ex, te_ex.X.iloc[:300], te_ex.y[:300],
+    metric=["crps", "nll"], method="permutation",
+    groups=ex_groups, random_state=SEED,
 )
 show_table(ex_expl.importance(), decimals=4)
 ex_bar = ex_expl.plot(["crps", "nll"], uncertainty="bootstrap")
 plt.show()
+release_models(globals(), ["m_mm_ex"])
 
 # %% [markdown]
 # ---
@@ -1764,8 +1857,9 @@ plt.show()
 #    cross-source PCA (`weights="equal"`) prevents wide embeddings from drowning
 #    tabular features while propagating missing items cleanly as `NaN`s.
 # 3. **Targeted adaptation and pooling sharpen densities:** `AdaptiveReducer`
-#    trains a small residual MLP through the frozen TFM (falling back to PCA at
-#    step 0 if validation loss does not improve), `LazyEnsembleModel` pools
+#    jointly adapts its PCA-initialized linear projection and residual MLP
+#    through the frozen TFM (falling back to PCA at step 0 if validation loss
+#    does not improve), `LazyEnsembleModel` pools
 #    complementary arms geometrically or linearly, and `groups_by` + `plot_row`
 #    attribute predictions right back to pixels and tokens.
 # 4. **Domain physics governs encoder choice:** Frozen vision/text backbones

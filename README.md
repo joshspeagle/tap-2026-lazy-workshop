@@ -18,7 +18,7 @@ Materials for the two-day hands-on workshop hosted by the University of Arizona 
 1. Click the **Open in Colab** badge for either session above.
 2. Select **Runtime -> Change runtime type -> T4 GPU** before running the first cell (a free 15 GB T4 fits all live exercises comfortably).
 3. Run the top installation cell (`if "google.colab" in sys.modules: %pip install ...`), which sets `SCIPY_ARRAY_API=1`, pins `scikit-learn<1.10`, and installs `lazy-tfm` from GitHub `main`.
-4. If you re-run Cell 1 after editing it or hitting a setup error, select **Runtime -> Restart session** so environment variables and packages reload cleanly.
+4. If Colab prompts to restart after `%pip` pins `scikit-learn<1.10`, or if you re-run Cell 1 after hitting a setup error, select **Runtime -> Restart session** and run from the next cell (**Imports**) downward (`SCIPY_ARRAY_API=1` is re-applied at the top of the Imports cell).
 
 ## Day 1 Schedule (90 Minutes)
 

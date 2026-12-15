@@ -74,9 +74,10 @@
 # cached on first use. On Colab, Jupytext uncomments the `%pip install` line
 # automatically during `.ipynb` conversion so `lazy-tfm` installs with the
 # `tabpfn` and `tabicl` backends (pinning `scikit-learn<1.10` for `tabpfn`
-# compatibility). If you re-run Cell 1 after editing it or hitting a setup
-# error, select *Runtime -> Restart session* so updated environment variables
-# and packages take effect cleanly.
+# compatibility). If Colab prompts to restart after `%pip` installs
+# `scikit-learn<1.10`, or if you re-run Cell 1 after hitting a setup error,
+# select *Runtime -> Restart session* and run from the next cell (**Imports**)
+# downward so `SCIPY_ARRAY_API=1` is active before `scipy` or `sklearn` load.
 
 # %% Install lazy-tfm and backends on Colab
 import os
@@ -91,6 +92,16 @@ if "google.colab" in sys.modules:
     pass
 
 # %% Imports, seed, and hardware diagnostics
+import os
+import sys
+
+if "scipy" in sys.modules and os.environ.get("SCIPY_ARRAY_API") != "1":
+    print(
+        "WARNING: scipy was already imported without SCIPY_ARRAY_API=1. "
+        "Select Runtime -> Restart session and re-run from this cell."
+    )
+os.environ["SCIPY_ARRAY_API"] = "1"
+
 from collections.abc import Mapping, Sequence
 import gc
 import time
@@ -154,9 +165,11 @@ print(
 # %% [markdown]
 # Helper functions package metric summaries, table rendering, safe CUDA memory
 # cleanup (`release_models`), and multi-panel figures so the teaching cells stay
-# focused on `lazy`'s API.
+# focused on `lazy`'s API. The helper cell below starts collapsed in Colab
+# (click *Show code* whenever you want to inspect it).
 
-# %% Workshop display and plotting helpers
+# %% Workshop display and plotting helpers cellView="form"
+#@title Workshop display and plotting helpers
 def rmse(
     y_pred: npt.ArrayLike,
     y_true: npt.ArrayLike,
@@ -403,7 +416,7 @@ def plot_chirp_overview(
     lo68, hi68 = dist_sweep.interval(0.68).T
     pts_all = metrics.grid_point_estimates(grid, pdfs)
     gap_mid = float(np.median(test_x["x"]))
-    dense_x = 4.2
+    dense_x = 7.0
     idx_dense = int(np.argmin(np.abs(x_sweep["x"] - dense_x)))
     idx_gap = int(np.argmin(np.abs(x_sweep["x"] - gap_mid)))
 
@@ -790,6 +803,43 @@ def plot_regime_importance(regime_df: pd.DataFrame, age_cut: float) -> None:
     ax.legend(fontsize=8, frameon=False)
     plt.show()
 
+
+def score_point_baseline(
+    label: str,
+    estimator: object,
+    x_tr: pd.DataFrame,
+    y_tr: npt.ArrayLike,
+    x_te: pd.DataFrame,
+    y_te: npt.ArrayLike,
+) -> dict[str, float | str]:
+    """Fits a point-only scikit-learn baseline and formats a summary row.
+
+    Args:
+        label: Model display name for the comparison table.
+        estimator: Unfitted scikit-learn regressor with ``fit`` and ``predict``.
+        x_tr: Training feature table, shape (n_train, n_features).
+        y_tr: Training targets, shape (n_train,).
+        x_te: Test feature table, shape (n_test, n_features).
+        y_te: Test targets, shape (n_test,).
+
+    Returns:
+        Dictionary matching ``score_distribution`` columns with ``NaN``
+        for distributional scores.
+    """
+    t0 = time.perf_counter()
+    pred = estimator.fit(x_tr, y_tr).predict(x_te)
+    return {
+        "model": label,
+        "pred_s": time.perf_counter() - t0,
+        "rmse": rmse(pred, y_te),
+        "cde_loss": np.nan,
+        "crps": np.nan,
+        "nll": np.nan,
+        "cov_68": np.nan,
+        "cov_95": np.nan,
+        "pit_ks": np.nan,
+    }
+
 # %% [markdown]
 # ---
 # ## 1. How In-Context Tabular Inference Works (The Chirp Puzzle)
@@ -862,7 +912,7 @@ print(
 #   stationary GP mean (vermilion dashed line) reverts toward zero across each
 #   gap with a symmetric Gaussian band and GBT (green dotted line) produces
 #   piecewise-constant steps against the black star test targets.
-# - **Bottom panels (1-D conditional slices):** In a dense region ($x = 4.20$,
+# - **Bottom panels (1-D conditional slices):** In a dense region ($x = 7.00$,
 #   left), `mean` (amber dashed), `median` (purple dash-dot), and `mode` (black
 #   dotted) nearly coincide. Inside the middle gap ($x \approx 4.9$, right),
 #   multimodal density separates the mean and median from the sharp peak mode.
@@ -908,10 +958,12 @@ plot_chirp_overview(
 #   preprocessing on the context and stores encoded context keys and values
 #   (controlled by `LazyModel(..., kv_cache=True)` by default).
 # - **`predict_distribution(X_test)` runs one forward pass per batch.** Softmax
-#   histogram heads (`"tabpfn"`, `"limix"`, `"tabfm"`) emit probability mass
-#   over fixed value buckets (`5,000` buckets for TabPFN v3.5), while quantile
-#   heads (`"tabicl"`, `"kumo"`, `"causilo"`, `"seldon"`) predict `999`
-#   conditional quantile knots.
+#   bar-distribution heads (`"tabpfn"`, `"limix"`) emit probability mass over
+#   fixed buckets (`5,000` buckets for TabPFN v3.5); quantile heads
+#   (`"tabicl"`, `"kumo"`, `"causilo"`, `"seldon"`) predict `999` conditional
+#   quantile knots; and `"tabfm"` uses a two-level hierarchical binned
+#   classifier over data-dependent equal-mass quantile bins averaged across
+#   shifted dithers.
 #
 # #### Technical Note: Why Cross-Entropy Pretraining Recovers the PPD
 #
@@ -1047,9 +1099,10 @@ for n_noise in (0, EX_N_DISTRACTORS):
 
 ex_df = pd.DataFrame(ex_rows).set_index("model")
 show_table(ex_df, decimals=4)
+gap_mid_idx = len(y_te_ex) // (2 * max(EX_N_GAPS, 1))
 plot_distractor_impact(
     ex_df, ex_grid, ex_pdfs[0], ex_pdfs[EX_N_DISTRACTORS],
-    y_te_ex, row_idx=len(y_te_ex) // 2,
+    y_te_ex, row_idx=gap_mid_idx,
 )
 
 # %% [markdown]
@@ -1097,7 +1150,7 @@ show_table(tabarena_tasks, decimals=0)
 # `HistGradientBoostingRegressor` and standardized `Ridge` on the exact same
 # fold-0 split.
 
-# %% Fit geometric pool once and evaluate five models on tabarena_houses (Table 2)
+# %% Load tabarena_houses and fit the TabPFN + TabICL geometric pool
 train_h, test_h = datasets.load_dataset("tabarena_houses", split=True, fold=0)
 print(f"{train_h.description} | {len(train_h):,} train, {len(test_h):,} test")
 
@@ -1116,6 +1169,8 @@ print(f"Ensemble fit (caches both TFM contexts): {pool_fit_s:.2f} s")
 
 tabpfn_h = pool_h.named_estimators_["tabpfn"]
 tabicl_h = pool_h.named_estimators_["tabicl"]
+
+# %% Score all five models on the shared pool grid (Table 2, Fig 2A)
 models_h = [
     (f"TabPFN ({tabpfn_h.provenance_['version']})", tabpfn_h),
     (f"TabICL ({tabicl_h.provenance_['version']})", tabicl_h),
@@ -1126,7 +1181,7 @@ for label, clf in models_h:
     t0 = time.perf_counter()
     dist_h = clf.predict_distribution(test_h.X)
     row_h, pit_vals = score_distribution(
-        dist_h, clf.grid_, test_h.y, label, time.perf_counter() - t0, "mean"
+        dist_h, pool_h.grid_, test_h.y, label, time.perf_counter() - t0, "mean"
     )
     rows_h.append(row_h)
     pit_h[label] = pit_vals
@@ -1137,14 +1192,9 @@ for label, base_clf in [
         preprocessing.StandardScaler(), linear_model.Ridge(alpha=1.0)
     )),
 ]:
-    t0 = time.perf_counter()
-    pred_base = base_clf.fit(train_h.X, train_h.y).predict(test_h.X)
-    rows_h.append({
-        "model": label, "pred_s": time.perf_counter() - t0,
-        "rmse": rmse(pred_base, test_h.y), "cde_loss": np.nan,
-        "crps": np.nan, "nll": np.nan, "cov_68": np.nan,
-        "cov_95": np.nan, "pit_ks": np.nan,
-    })
+    rows_h.append(score_point_baseline(
+        label, base_clf, train_h.X, train_h.y, test_h.X, test_h.y
+    ))
 
 df_h = pd.DataFrame(rows_h).set_index("model")
 show_table(df_h, decimals=4)
@@ -1233,7 +1283,9 @@ ins_comp = pd.concat([
         ins_test.y, grid_ins_y, pdfs_ins_from_log,
         point="median", label="Log fit (rebinned)",
     ),
-])[["point_estimate", "cde_loss", "crps", "nll", "pit_ks", "pit_ks_pvalue"]]
+]).set_index("model")[[
+    "point_estimate", "cde_loss", "crps", "nll", "pit_ks", "pit_ks_pvalue"
+]]
 show_table(ins_comp, decimals=4)
 
 plot_insurance_pdfs(
@@ -1651,16 +1703,18 @@ plt.show()
 # - **Context density overlay (`plot_density`):** Plots the query's predicted
 #   density against the target values of the highest-impact training rows.
 # - **Neighbor strip (`plot_neighbors`):** Compares query row `0`'s feature
-#   values side by side with its three most influential context mixes. (On Day 2,
-#   we extend this exact diagnostic pattern to multimodal image-and-text row
-#   cards via `plot_row`.)
+#   values side by side with up to three positive- and three negative-influence
+#   context mixes (up to six neighbor strips total). (On Day 2, we extend this
+#   exact diagnostic pattern to multimodal image-and-text row cards via
+#   `plot_row`.)
 
 # %% Attribute query predictions back to individual context rows (Fig 4E)
 ctx_c = interp.explain_context(
     smooth_c, X_c_eval.iloc[:3], y_c_eval[:3], c_train.X, c_train.y,
     metric=METRICS_C, method="gradient",
 )
-show_table(ctx_c.top(3, "mean", X_context=c_train.X), decimals=2)
+top_c0 = ctx_c.top(3, "mean", X_context=c_train.X)
+show_table(top_c0[top_c0["row"] == 0], decimals=2)
 
 dens_plot = ctx_c.plot_density(
     0, model=smooth_c, X=X_c_eval.iloc[:3], metric="mean"
@@ -1749,14 +1803,17 @@ if RUN_DC1:
         ).T,
         decimals=4,
     )
+    release_models(globals(), ["photoz"])
 
     dc1_split = datasets.fetch_dc1_biased(n_train=10_000, n_calibration=200)
     x_bias_z = dc1_split.biased.features("mag-color")
     z_bias_tr = dc1_split.biased.redshift
     x_cal_z = dc1_split.calibration.features("mag-color")
     z_cal_tr = dc1_split.calibration.redshift
-    x_rep_test = dc1_split.test.features("mag-color").iloc[:3_000]
-    z_rep_test = dc1_split.test.redshift[:3_000]
+    rep_idx = dc1_rng.choice(len(dc1_split.test), size=3_000, replace=False)
+    x_rep_all = dc1_split.test.features("mag-color")
+    x_rep_test = x_rep_all.iloc[rep_idx].reset_index(drop=True)
+    z_rep_test = dc1_split.test.redshift[rep_idx]
 
     m_z_b = lazy.LazyModel("tabpfn", n_estimators=4, random_state=SEED).fit(
         x_bias_z, z_bias_tr
@@ -1765,19 +1822,22 @@ if RUN_DC1:
         pd.concat([x_bias_z, x_cal_z], ignore_index=True),
         np.concatenate([z_bias_tr, z_cal_tr]),
     )
+    dc1_comp = pd.concat([
+        m_z_b.evaluate(
+            x_rep_test, z_rep_test, method="mode",
+            y_grid=datasets.DC1_GRID, scale="1+y",
+        ),
+        m_z_r.evaluate(
+            x_rep_test, z_rep_test, method="mode",
+            y_grid=datasets.DC1_GRID, scale="1+y",
+        ),
+    ], ignore_index=True)
+    dc1_comp.index = ["Biased context only", "Biased + 200 cal rows"]
     show_table(
-        pd.concat([
-            m_z_b.evaluate(
-                x_rep_test, z_rep_test, method="mode",
-                y_grid=datasets.DC1_GRID, scale="1+y",
-            ),
-            m_z_r.evaluate(
-                x_rep_test, z_rep_test, method="mode",
-                y_grid=datasets.DC1_GRID, scale="1+y",
-            ),
-        ])[["bias", "sigma_mad", "outlier_rate_015", "cde_loss", "crps"]],
+        dc1_comp[["bias", "sigma_mad", "outlier_rate_015", "cde_loss", "crps"]],
         decimals=4,
     )
+    release_models(globals(), ["m_z_b", "m_z_r"])
 
 # %% [markdown]
 # ---
