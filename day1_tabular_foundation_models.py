@@ -1617,7 +1617,7 @@ show_table(smooth_c.evaluate(c_test.X, c_test.y, method="mode").T, decimals=4)
 
 # %% [markdown]
 # Next we run **permutation**, **LOCO**, sampled **Shapley** (`n_permutations=16`),
-# and **integrated gradients** (`n_steps=64`) on the same `30` held-out mixes,
+# and **integrated gradients** (default `n_steps=128`) on the same `30` held-out mixes,
 # check exact additivity via `sum_error`, and compare rankings in Table 5.
 
 # %% Compare permutation, LOCO, sampled Shapley, and IG on concrete (Table 5)
@@ -1635,7 +1635,7 @@ shap_c = interp.explain(
 )
 ig_c = interp.explain(
     smooth_c, X_c_eval, y_c_eval, c_train.X, c_train.y,
-    metric=METRICS_C, method="integrated_gradients", n_steps=64,
+    metric=METRICS_C, method="integrated_gradients",
     random_state=SEED,
 )
 
