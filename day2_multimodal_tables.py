@@ -25,30 +25,26 @@
 #
 # **University of Arizona TAP Workshop (Day 2 of 2), 16 December 2026 (90 minutes)**
 #
-# Yesterday we treated tabular foundation models (TFMs) on purely numerical
-# and categorical columns. Scientific and commercial catalogs routinely pair
-# numbers with non-tabular measurements: an image cutout, a short note or
-# observer log, or a photometric time series. Today we work through two
-# guiding questions:
+# > **TL;DR:** You can fold image cutouts, text fields, and light curves straight
+# > into `lazy` without fine-tuning a multimodal transformer: extract frozen
+# > embeddings, balance each source inside `lazy.Tabularizer`, adapt
+# > projections when needed with `AdaptiveReducer`, weight ensembles properly, and
+# > trace predictions back to raw pixels and word tokens.
 #
-# 1. **Representation and fusion (Minutes 0 to 55):** How do frozen pretrained
-#    encoders, high-dimensional embedding geometry, equal-variance `Tabularizer`
-#    fusion, episodic `AdaptiveReducer`, density pooling, and `bag_size` turn
-#    mixed image, text, and tabular columns into calibrated conditional densities
-#    $p(y \mid x)$ without fine-tuning a multimodal transformer?
-# 2. **Attribution, scaling, and domain limits (Minutes 55 to 90):** How do we
-#    trace multimodal predictions back to individual modalities, pixels, word
-#    tokens, and training context rows, scale to full splits, and recognize when
-#    astronomical flux dynamic range demands domain-trained encoders?
+# Day 1 stayed inside tidy numerical and categorical tables, whereas real data
+# catalogs routinely pair galaxy cutouts, light curves, and observing notes
+# with numbers (just as retail catalogs mix specs with photos and blurbs). On
+# Day 2 we extend `lazy` to mixed modalities by running each non-tabular column
+# through a frozen **encoder** $E$ into a compact **embedding**, balancing those
+# embeddings alongside numerical columns inside `lazy.Tabularizer`, and handing
+# the resulting table to `LazyModel` or `LazyEnsembleModel`.
 #
-# `lazy`'s multimodal pipeline mirrors Monday's colloquium architecture: pass
-# each non-tabular column through a frozen **encoder** $E$ to extract a fixed
-# vector **embedding**, compress embeddings alongside the numerical table using
-# `lazy.Tabularizer` to respect TFM context width limits, and feed the compact
-# table to `LazyModel` or `LazyEnsembleModel`. At the end of the session, we
-# connect this workflow directly to astronomical image dynamic range
-# (`stretch="item"` vs. `stretch="context"`) and time-series redshift estimation
-# (`plasticc_ddf`).
+# Along the way we check why naive high-dimensional embeddings misbehave in raw
+# space, when episodic projection learning (`AdaptiveReducer`) beats PCA, how
+# pixel and token gradient attribution actually works in `lazy.interp`, and why
+# astronomical flux dynamic range (`stretch="item"` vs. `stretch="context"`) and
+# irregular time series (`plasticc_ddf`) push frozen natural-image encoders past
+# their limits.
 #
 # ## Workshop Roadmap (90 Minutes)
 #
@@ -58,28 +54,29 @@
 # | **1. Exploring MulTaBench** | 0:08 to 0:16 | 40-table suite, Letterboxd (`poster` + 3 texts + table), missingness, `plot_rows` | **Fig 1A, Fig 1B** (`N=3,000` context) |
 # | **2. Embedding Geometry** | 0:16 to 0:34 | `lazy.encoders`, disk cache, $1/\sqrt{d}$ cosine shell, PCA scree + t-SNE, 25-NN probe, **Explore 1** | **Fig 2A to 2E** (DINOv2 vs CLIP/SigLIP2) |
 # | **3. `Tabularizer` & Baselines** | 0:34 to 0:46 | Equal-variance PCA fusion, single-modality and classical ablations, **Explore 2** | **Table 1, Fig 3A, Fig 3B** |
-# | **4. Design Choices** | 0:46 to 1:06 | `n_columns` sweep, episodic `AdaptiveReducer`, geometric vs linear pooling, `bag_size` *(Skip A)* | **Fig 4A to 4E, Table 2** |
+# | **4. Design Choices** | 0:46 to 1:06 | `n_columns` sweep, episodic `AdaptiveReducer`, geometric vs linear pooling (`1:2`), `bag_size` *(Skip A)* | **Table 2, Fig 4A to 4E** |
 # | **5. Multimodal `lazy.interp`** | 1:06 to 1:20 | `groups_by(by="modality")`, end-to-end `plot_row` pixels & tokens, `plot_neighbors` | **Fig 5A to 5C** |
 # | **6. Full Split & Astronomy** | 1:20 to 1:28 | Full `8,376` context run, galaxy flux `stretch` pitfalls + Zoobot, `plasticc_ddf`, **Explore 3** *(Skip B)* | **Table 3, Fig 6A to 6D** |
-# | **7. Recap & Next Steps** | 1:28 to 1:30 | Core Day 2 takeaways and multimodal `lazy` quick reference | Reference summary |
+# | **7. Wrapping Up** | 1:28 to 1:30 | Practical checklist and multimodal `lazy` quick reference | Checklist and cheat sheet |
 #
-# Cells labeled **Explore** are short 5-minute hands-on checks. Predict what
-# will happen before running each one, edit the uppercase `EX_*` settings,
-# and inspect both the table and accompanying figure.
+# Cells labeled **Explore** are short 5-minute detours. Make a quick guess
+# before hitting run, edit the uppercase `EX_*` settings, and see whether the
+# tables and plots match your expectations.
 
 # %% [markdown]
 # ## 0. Setup, Hardware Check, and Helpers
 #
-# On Google Colab, select *Runtime -> Change runtime type -> T4 GPU* before
-# running the first cell. A free T4 provides 15 GB of VRAM, which fits every
-# live run cleanly while encoder disk caching keeps repeated ablations fast
-# (`scikit-learn<1.10` is pinned for `tabpfn 10.3.0` compatibility; first-time
-# checkpoint downloads fetch ~88 MB for DINOv2-small, ~134 MB for E5-small,
-# ~599 MB for CLIP in Explore 1, and ~60 MB for Zoobot). If Colab prompts to
-# restart after `%pip` installs `scikit-learn<1.10`, or if you re-run Cell 1
-# after hitting a setup error, select *Runtime -> Restart session* and run
-# from the next cell (**Imports**) downward so `SCIPY_ARRAY_API=1` stays set
-# before `scipy` or `sklearn` load.
+# Switch your Google Colab runtime to a T4 GPU (*Runtime -> Change runtime type -> T4 GPU*)
+# before starting. Its 15 GB of VRAM fits every cell comfortably, while on-disk
+# encoder caching keeps repeated ablations fast once the first run downloads
+# `'scikit-learn<1.10'` (pinned for `tabpfn 10.3.0`) and the backbone weights
+# (~88 MB for DINOv2-small, ~134 MB for E5-small, ~599 MB for CLIP in Explore 1,
+# and ~60 MB for Zoobot).
+#
+# > **Side note:** If Colab prompts you to restart after `%pip` installs
+# > `scikit-learn<1.10`, or if you re-run the install cell after hitting a setup
+# > error, click *Runtime -> Restart session* and start back from the **Imports**
+# > cell so `SCIPY_ARRAY_API=1` is set before `scipy` or `sklearn` loads.
 
 # %% Install lazy-tfm with backends, encoders, and MulTaBench on Colab
 import os
@@ -166,10 +163,10 @@ print(
 )
 
 # %% [markdown]
-# Helper functions share the same scoring convention (`cde_loss` lower is
-# better, matching Day 1), safe model cleanup (`release_models`), single-pass
-# `score_distribution`, and Okabe-Ito visualizations across all seven sections.
-# The helper cell below starts collapsed in Colab (click *Show code* to open).
+# All display, `score_distribution`, CUDA cleanup (`release_models`), and figure
+# functions stay tucked inside the next cell using Day 1's scoring rules
+# (`cde_loss` lower is better). Colab hides it behind a form toggle; click
+# *Show code* whenever you want to inspect the plotting helpers.
 
 # %% Workshop display, scoring, and plotting helpers cellView="form"
 #@title Workshop display, scoring, and plotting helpers
@@ -588,8 +585,8 @@ def plot_ensemble_pdfs(
     styles = [
         ("Classical", "gray", ":", 1.4),
         ("Pretrained", "#0072B2", "--", 1.5),
-        ("Geometric pool", "#D55E00", "-", 1.8),
-        ("Linear pool", "#009E73", "-", 1.6),
+        ("Geometric pool (1:2)", "#D55E00", "-", 1.8),
+        ("Linear pool (1:2)", "#009E73", "-", 1.6),
     ]
     n_films = len(titles)
     fig, axes = plt.subplots(
@@ -854,84 +851,143 @@ def plot_full_split_diagnostics(
     plt.show()
 
 
+def _prepare_tabular_splits(
+    tr_x: pd.DataFrame,
+    te_x: pd.DataFrame,
+    item_cols: list[str],
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Extracts aligned pure-tabular splits with shared categorical dtypes.
+
+    Args:
+        tr_x: Raw training feature DataFrame including modality columns.
+        te_x: Raw test feature DataFrame including modality columns.
+        item_cols: Modality column names to drop before table-only fitting.
+
+    Returns:
+        Tuple ``(x_tab_tr, x_tab_te)`` with ``datetime`` columns excluded and
+        string/object columns cast to matching training categoricals.
+    """
+    x_tab_tr = (
+        tr_x.drop(columns=item_cols)
+        .select_dtypes(exclude=["datetime", "datetimetz"])
+        .copy()
+    )
+    x_tab_te = te_x[x_tab_tr.columns].copy()
+    cat_cols = x_tab_tr.select_dtypes(include=["object", "string"]).columns
+    x_tab_tr = x_tab_tr.astype({c: "category" for c in cat_cols})
+    x_tab_te = x_tab_te.astype({c: x_tab_tr[c].dtype for c in cat_cols})
+    return x_tab_tr, x_tab_te
+
+
+def _fit_and_score_arm(
+    model: object,
+    x_tr: pd.DataFrame,
+    y_tr: object,
+    x_te: pd.DataFrame,
+    y_te: object,
+    label: str,
+) -> dict[str, object]:
+    """Fits one MulTaBench arm and returns its summary distribution metrics.
+
+    Args:
+        model: Unfitted ``LazyModel`` or pipeline exposing ``fit`` and
+            ``predict_distribution``.
+        x_tr: Training feature table with shapes matching the arm inputs.
+        y_tr: Training targets aligned with ``x_tr``.
+        x_te: Evaluation feature table matching ``x_tr`` columns.
+        y_te: Held-out targets aligned with ``x_te``.
+        label: Row label for the summary metrics table.
+
+    Returns:
+        Dictionary of predictive and calibration metrics from
+        ``score_distribution``.
+    """
+    model.fit(x_tr, y_tr)
+    row, _ = score_distribution(
+        model.predict_distribution(x_te),
+        estimator_grid(model),
+        y_te,
+        label,
+        point="median",
+    )
+    return row
+
+
 def benchmark_multabench_dataset(
     dataset_name: str,
     seed: int = 42,
+    image_encoder: object | None = None,
 ) -> tuple[pd.DataFrame, object, object]:
     """Compares table-only vs. multimodal TabPFN on a MulTaBench split.
 
     Args:
         dataset_name: Registered ``multabench_*`` dataset identifier.
         seed: Random seed passed to ``Tabularizer`` and ``LazyModel``.
+        image_encoder: Optional image encoder instance; defaults to
+            ``dinov2-with-registers-small``.
 
     Returns:
         Tuple ``(summary_df, mm_pipe, test_ds)`` with indexed scores, the
         fitted multimodal pipeline, and the loaded test dataset.
     """
     tr_ex, te_ex = datasets.load_dataset(dataset_name, split=True)
+    enc = (
+        image_encoder
+        if image_encoder is not None
+        else encoders.get_encoder("image", model="dinov2-with-registers-small")
+    )
     ex_items = {
-        col: IMAGE_ENCODER if kind == "image" else kind
+        col: enc if kind == "image" else kind
         for col, kind in tr_ex.modalities.items()
     }
-    x_tab_tr = tr_ex.X.drop(columns=list(ex_items)).select_dtypes(
-        exclude=["datetime", "datetimetz"]
-    ).copy()
-    x_tab_te = te_ex.X[x_tab_tr.columns].copy()
-    cat_cols = x_tab_tr.select_dtypes(include=["object", "string"]).columns
-    x_tab_tr = x_tab_tr.astype({c: "category" for c in cat_cols})
-    x_tab_te = x_tab_te.astype({c: x_tab_tr[c].dtype for c in cat_cols})
+    x_tab_tr, x_tab_te = _prepare_tabular_splits(
+        tr_ex.X, te_ex.X, list(ex_items)
+    )
 
     rows = []
     if x_tab_tr.shape[1] > 0:
         m_tab = lazy.LazyModel("tabpfn", n_estimators=4, random_state=seed)
-        m_tab.fit(x_tab_tr, tr_ex.y)
-        row_tab, _ = score_distribution(
-            m_tab.predict_distribution(x_tab_te),
-            estimator_grid(m_tab),
-            te_ex.y,
-            f"{dataset_name}: table",
-            point="median",
+        rows.append(
+            _fit_and_score_arm(
+                m_tab, x_tab_tr, tr_ex.y, x_tab_te, te_ex.y,
+                f"{dataset_name}: table",
+            )
         )
-        rows.append(row_tab)
         del m_tab
         free_gpu_memory()
 
     mm_pipe = lazy.make_pipeline(
         lazy.Tabularizer(ex_items, random_state=seed),
         lazy.LazyModel("tabpfn", n_estimators=4, random_state=seed),
-    ).fit(tr_ex.X, tr_ex.y)
-    row_mm, _ = score_distribution(
-        mm_pipe.predict_distribution(te_ex.X),
-        estimator_grid(mm_pipe),
-        te_ex.y,
-        f"{dataset_name}: multimodal",
-        point="median",
     )
-    rows.append(row_mm)
+    rows.append(
+        _fit_and_score_arm(
+            mm_pipe, tr_ex.X, tr_ex.y, te_ex.X, te_ex.y,
+            f"{dataset_name}: multimodal",
+        )
+    )
     return pd.DataFrame(rows).set_index("model"), mm_pipe, te_ex
 
 # %% [markdown]
 # ---
 # ## 1. Multimodal Data and Exploring MulTaBench
 #
-# [MulTaBench](https://arxiv.org/abs/2605.10616) (Arazi et al. 2026) packages 40
-# multimodal regression tables (20 image + table, 20 text + table) with fixed
-# train/test splits. We focus on `multabench_letterboxd_movies` because it pairs
-# four distinct data types simultaneously:
+# [MulTaBench](https://arxiv.org/abs/2605.10616) (Arazi et al. 2026) bundles 40
+# multimodal regression tables (20 image + table, 20 text + table) on pinned
+# train/test splits. We'll use `multabench_letterboxd_movies` as our main
+# playground because it packs four data types into one table: an 8-bit RGB
+# `poster` column (100% present), `name` (title, 100% present), `tagline` (36%
+# present, 64% missing), `themes` (18% present, 82% missing), two language
+# categoricals (`Primary language` and `Spoken language`), and 21 numeric/binary
+# columns (`date`, `minute`, plus 19 `genre_*` indicators). That pattern of
+# patchily populated text beside dense columns behaves a lot like multi-survey
+# catalogs in observational astronomy.
 #
-# - **1 image column (`poster`):** 8-bit RGB film poster paths (100% present).
-# - **3 text columns:** `name` (title, 100% present), `tagline` (~64% missing),
-#   and `themes` (~82% missing), resembling incomplete multi-survey catalogs in
-#   observational astronomy.
-# - **2 categorical columns:** `Primary language` and `Spoken language`.
-# - **21 numeric and binary columns:** release year (`date`), runtime
-#   (`minute`), and 19 binary genre indicators (`genre_*`).
-#
-# The target $y \in [0.5, 5.0]$ is each film's community mean star rating.
-# Loading with `split=True` downloads the table and poster archive (~400 MB on
-# first run) and returns split 0 (`8,376` training films, `4,188` test films).
-# Notice in Figure 1A how starkly completeness varies across columns before we
-# inspect six film strips (`Figure 1B`) rendered via `lazy.plotting.plot_rows`.
+# The regression target $y \in [0.5, 5.0]$ is each film's community mean star
+# rating. Calling `split=True` downloads the table and poster archive (~400 MB on
+# first run) and loads split 0 (8,376 training films, 4,188 test films). Look
+# first at Figure 1A to see how severely completeness varies across fields, then
+# inspect six film strips rendered via `lazy.plotting.plot_rows` (`Figure 1B`).
 
 # %% Browse MulTaBench suites without downloading data
 catalog = datasets.list_datasets()
@@ -959,10 +1015,11 @@ show_table(missing_stats.loc[stat_cols], decimals=1)
 plot_missingness(train.X, test.X, stat_cols)
 
 # %% [markdown]
-# Rather than writing ad-hoc plotting loops for mixed images and text,
-# `lazy.plotting.plot_rows` draws compact strips (thumbnails up to 256 px,
-# wrapped strings, and formatted tabular values beside targets). Pass
-# `targets=` matching `len(rows)`, not the entire table (`Figure 1B`).
+# Rather than wiring custom Matplotlib loops whenever you want to inspect raw
+# inputs, `lazy.plotting.plot_rows` lays out compact strips combining 256 px
+# thumbnails, wrapped text strings, formatted numbers, and targets (`Figure 1B`).
+# Just match `targets=` to your selected `rows` slice rather than passing the
+# full table.
 
 # %% Render 6 multimodal catalog strips using lazy.plotting.plot_rows (Fig 1B)
 sample_idx = [int(i) for i in rng.choice(len(train), size=6, replace=False)]
@@ -976,9 +1033,11 @@ strips = plotting.plot_rows(
 plt.show()
 
 # %% [markdown]
-# For interactive speed across Sections 2 through 5 on T4, we draw a
-# deterministic subsample (`3,000` training context films, `1,000` test query
-# films), then evaluate on all `8,376` training films in Section 6A.
+# To keep Sections 2 through 5 snappy during live runs, we slice out `3,000`
+# training context films and `1,000` test query films (and pin
+# `dinov2-with-registers-small` as `IMAGE_MODEL` so the embedding geometry
+# below stays reproducible even if `lazy`'s default encoder changes). In
+# Section 6A we scale back up to all `8,376` context films.
 
 # %% Draw working subsample for interactive experiments
 N_CONTEXT = 3_000
@@ -1017,32 +1076,31 @@ print(
 # ## 2. Encoders and Embedding Space Geometry
 #
 # An encoder $E: \mathcal{X}_{\text{raw}} \to \mathbb{R}^d$ in `lazy.encoders`
-# satisfies scikit-learn's `TransformerMixin` contract: `transform` maps a
-# column of raw items (file paths, image arrays, strings, or 1-D series) into a
-# `float64` matrix of shape `(n_items, d_out)`, emitting all-`NaN` rows where
-# an item is missing.
+# follows scikit-learn's `TransformerMixin` API: calling `transform` takes a
+# column of raw file paths, image arrays, text strings, or 1-D series and
+# returns a `float64` array of shape `(n_items, d_out)`, putting all-`NaN` rows
+# wherever an input item is missing. Here is what comes built in across the
+# three modalities:
 #
-# `lazy`'s built-in pretrained and classical encoders span three modalities:
-#
-# - **Image (`"image"`; this notebook pins `dinov2-with-registers-small`
-#   as `IMAGE_MODEL`, $d=384$):** plus
-#   `dinov2-large` ($1024$), `siglip2-base-patch16-224` ($768$),
-#   `clip-vit-base-patch16` ($512$), and galaxy morphology backbone
-#   `zoobot-encoder-convnext_nano` ($640$), alongside weight-free
-#   `"image_statistics"` ($24$) and `"image_pixels"`.
-# - **Text (`"text"` -> `e5-small-v2`, $d=384$):** plus `bge-small-en-v1.5`,
-#   `all-MiniLM-L6-v2`, `gte-modernbert-base`, and `Qwen3-Embedding-0.6B`,
-#   alongside classical `"text_hashing"` and `"text_statistics"`.
-# - **Time series (`"time"` -> `chronos-t5-tiny`, $d=256$):** plus
+# - **Image (`"image"`, pinned here to `dinov2-with-registers-small`, $d=384$):**
+#   plus `dinov2-large` (1024), `siglip2-base-patch16-224` (768),
+#   `clip-vit-base-patch16` (512), galaxy morphology backbone
+#   `zoobot-encoder-convnext_nano` (640), and weight-free `"image_statistics"`
+#   (24) / `"image_pixels"`.
+# - **Text (`"text"`, default `e5-small-v2`, $d=384$):** plus `bge-small-en-v1.5`,
+#   `all-MiniLM-L6-v2`, `gte-modernbert-base`, `Qwen3-Embedding-0.6B`, and
+#   classical `"text_hashing"` / `"text_statistics"`.
+# - **Time series (`"time"`, default `chronos-t5-tiny`, $d=256$):** plus
 #   `chronos-bolt-small`, `chronos-2`, `timesfm-2.5-200m`, and weight-free
-#   `"time_statistics"` and `"time_spectrum"`.
+#   `"time_statistics"` / `"time_spectrum"`.
 #
-# Note two details when running `image.Pretrained`: first, non-8-bit float
-# cutouts trigger `stretch` and append bound metadata (`low0..high2` under
-# `"item"`), whereas 8-bit film posters simply append fixed `[0, 255]` bounds
-# (`384 + 6 = 390` columns) that we filter out below when examining pure DINOv2
-# geometry; second, `lazy` caches embeddings to disk by encoder version and
-# preprocessing settings so repeated ablations reload in milliseconds.
+# > **Side note on `image.Pretrained` output width and caching:** Non-8-bit float
+# > cutouts trigger dynamic-range `stretch` bounds (`low0` through `high2`
+# > under `"item"`), while 8-bit film posters append fixed `[0, 255]` bounds
+# > (`384 + 6 = 390` columns), which we strip next so we measure pure DINOv2
+# > coordinates. `lazy` caches computed embeddings on disk keyed by encoder
+# > version and preprocessing arguments, so repeated ablations reload in
+# > milliseconds instead of re-running the vision backbone.
 
 # %% Inspect registered encoders and compute cached DINOv2 poster embeddings
 for mod in ("image", "text", "time"):
@@ -1073,19 +1131,23 @@ print(f"Timing -> cold encode: {cold_s:.2f} s | cached reload: {warm_s:.3f} s")
 # %% [markdown]
 # ### High-Dimensional Geometry and Cosine Similarity
 #
-# Because embedding norms vary with contrast, normalizing each vector onto the
+# Because raw embedding vector norms vary across images, normalizing onto the
 # unit hypersphere $\hat{e}_i = e_i / \lVert e_i \rVert_2 \in \mathbb{S}^{d-1}$
-# lets cosine similarity measure semantic alignment directly:
+# lets cosine similarity track semantic direction directly:
 #
-# $$\cos\theta_{ij} = \hat{e}_i \cdot \hat{e}_j = 1 - \frac{1}{2}\bigl\lVert \hat{e}_i - \hat{e}_j \bigr\rVert_2^2.$$
+# $$
+# \cos\theta_{ij} = \hat{e}_i \cdot \hat{e}_j = 1 - \frac{1}{2}\bigl\lVert \hat{e}_i - \hat{e}_j \bigr\rVert_2^2.
+# $$
 #
-# **Null concentration benchmark:** If $u, v \in \mathbb{S}^{d-1}$ are drawn
-# independently and isotropically, $\mathbb{E}[u \cdot v] = 0$ and
-# $\mathrm{Var}(u \cdot v) = d\,(1/d)^2 = 1/d$. Thus in $d = 384$ dimensions,
-# two random directions almost always sit within $\sigma = 1/\sqrt{384} \approx 0.051$
-# of orthogonal. In Figure 2A, the blue histogram of empirical DINOv2 poster pairs
-# shifts right and widens far beyond the dashed isotropic null curve, while
-# Figure 2B displays the query film beside its top-5 visual cosine neighbors.
+# How spread out should cosine similarities look by chance? If
+# $u, v \in \mathbb{S}^{d-1}$ are sampled independently and isotropically, symmetry
+# gives $\mathbb{E}[u_m^2] = 1/d$ per coordinate, so $\mathbb{E}[u \cdot v] = 0$
+# and $\mathrm{Var}(u \cdot v) = d\,(1/d)^2 = 1/d$. By the central limit theorem
+# at $d = 384$, random directions concentrate tightly inside an approximately
+# Gaussian shell of width $\sigma = 1/\sqrt{384} \approx 0.051$. In Figure 2A,
+# empirical DINOv2 poster pairs shift right and spread well past that dashed
+# isotropic null Gaussian, showing genuine semantic structure, while Figure 2B
+# pulls out the query film beside its top-5 visual nearest neighbors.
 
 # %% Check high-dimensional cosine concentration and nearest posters (Fig 2A, 2B)
 plot_cosine_concentration(poster_emb, max_rows=500)
@@ -1103,15 +1165,14 @@ show_posters(
 # %% [markdown]
 # ### Intrinsic Dimensionality: Scree Plot, 2-D PCA, and t-SNE
 #
-# Why not compress all 384 DINOv2 coordinates down to two dimensions and pass
-# two columns into TabPFN? Figure 2C evaluates that question across three views:
-#
-# - **Left (Cumulative variance scree):** Orange markers highlight variance
-#   retained at 2, 30, 60, and 120 principal components; two directions discard
-#   most visual structure.
-# - **Center and Right (2-D PCA vs. 2-D t-SNE colored by star rating):** Smooth
-#   stylistic clusters appear under nonlinear t-SNE while high and low ratings
-#   spread across many directions, showing why `Tabularizer` keeps dozens of PCs.
+# So why not squash all 384 DINOv2 numbers down to two summary columns and pass
+# TabPFN a compact 2-D table? Figure 2C tests whether two dimensions are
+# anywhere near enough. On the left scree curve, vermilion dots mark how little
+# variance two PCA axes keep compared with `30`, `60`, and `120` components.
+# Across the 2-D PCA and nonlinear t-SNE scatter plots, stylistic clusters pop
+# out clearly in t-SNE space, yet high and low star ratings remain spread over
+# dozens of latent axes, which is why `Tabularizer` keeps dozens of principal
+# components rather than two.
 
 # %% Scree plot alongside 2-D PCA and t-SNE maps of poster embeddings (Fig 2C)
 n_pca_comp = min(120, len(poster_emb) - 1)
@@ -1132,11 +1193,11 @@ xy_tsne = tsne_2.fit_transform(pcs[:, :n_tsne_in])
 plot_embedding_manifold(cum_var, pcs, xy_tsne, y_ctx)
 
 # %% [markdown]
-# Text embeddings behave identically via `e5-small-v2` (`384` normalized
-# dimensions). Before fitting a TFM, a fast cosine $k$-NN regression probe
-# tests how much raw target signal sits directly in each embedding space
-# (`Figure 2D`), while verifying how `lazy` maps missing `tagline` rows cleanly
-# to `NaN` rows without failing.
+# Text embeddings follow the same pattern through `e5-small-v2` (384
+# normalized coordinates). Before training any tabular model, running a fast
+# cosine 25-NN regression probe shows how much predictive signal already sits
+# directly in poster DINOv2 vectors vs. non-null tagline embeddings (`Figure 2D`),
+# filtering missing taglines via `has_tagline` before neighbor lookup.
 
 # %% Embed film taglines and run cosine k-NN signal probe (Fig 2D)
 text_encoder = encoders.get_encoder("text")
@@ -1179,17 +1240,13 @@ plot_knn_signal(
 )
 
 # %% [markdown]
-# **Explore 1 (5 min): Vision vs. Vision-Language Embeddings (`clip` vs `siglip2`)**
+# **Explore 1 (5 min): Vision vs. Vision-Language Embeddings (`clip` vs. `siglip2`)**
 #
-# - **Predict first:** DINOv2 learns purely from image structure, whereas CLIP
-#   (`clip-vit-base-patch16`) and SigLIP 2 (`siglip2-base-patch16-224`) align
-#   images with text captions. Does switching `EX_IMAGE_MODEL` pull neighbors
-#   matched by poster typography/title cues or visual composition (`Figure 2E`)?
-# - **Edit & Run:** Swap `EX_IMAGE_MODEL`, keeping `EX_QUERY_ROW = 0` to
-#   compare directly against Figure 2B (or change `EX_QUERY_ROW` to inspect
-#   another film).
-# - **Check:** Compare both cosine similarity magnitudes and retrieved film
-#   genres across encoders.
+# DINOv2 learns purely from image patches, whereas CLIP (`clip-vit-base-patch16`)
+# and SigLIP 2 (`siglip2-base-patch16-224`) match posters to text captions.
+# Swap `EX_IMAGE_MODEL` below while keeping `EX_QUERY_ROW = 0` to compare Figure 2E
+# directly against Figure 2B, and check whether vision-language alignment pulls
+# matches based on poster typography and titles or keeps visual composition.
 
 # %% Explore 1: swap image encoder and inspect retrieved semantic neighbors (Fig 2E)
 EX_IMAGE_MODEL = "clip-vit-base-patch16"  # Try "siglip2-base-patch16-224".
@@ -1213,31 +1270,39 @@ show_posters(
 # ## 3. `Tabularizer`: Equal-Variance Fusion and Baselines
 #
 # Concatenating three 384-D text embeddings plus a 390-D image embedding beside
-# 23 tabular columns yields $1{,}565$ raw features. That width slows row/column
-# attention and lets high-dimensional embedding variance drown compact tabular
-# cues like release year (`date`) and runtime (`minute`).
+# 23 tabular columns creates 1,565 raw columns. Passing that raw table straight
+# into a TFM slows row/feature attention and overwhelms compact tabular
+# predictors like release year (`date`) and runtime (`minute`) with hundreds of
+# correlated embedding dimensions.
 #
-# `lazy.Tabularizer` prevents high-dimensional domination via variance-equalized
-# cross-source PCA:
+# `lazy.Tabularizer` balances heterogeneous sources before the TFM sees them:
 #
-# 1. Each source (every encoded item column $k \in \{0, \dots, K-1\}$, plus the
-#    tabular remainder with each $c$-category one-hot column, $c > 1$, scaled
-#    by $1/\sqrt{c-1}$) is standardized independently.
-# 2. Separate PCA yields eigenvalues $\{\lambda_{ki}\}$ for source $k$ across
-#    its $m_k$ varying columns.
-# 3. `Tabularizer` ranks principal components across all sources jointly via
-#    $$s_{ki} = \frac{v_k}{m_k}\,\lambda_{ki}.$$
-#    Under `weights="equal"` (default), $v_k = 1$ gives every source equal prior
-#    variance budget regardless of dimensionality (assigning each first varying
-#    PC score $+\infty$ so no modality gets starved), keeping the top `n_columns`
-#    (default `120`) components for `LazyModel`. Missing items stay `NaN` in
-#    their own PCs while tabular missing cells map to `0`.
+# 1. **Per-source standardization:** Each item embedding block and the tabular
+#    remainder (indexed over sources $k = 0, \dots, K$, scaling each
+#    $c$-category one-hot block, $c > 1$, by $1/\sqrt{c-1}$ so one categorical
+#    column carries unit total variance like one numeric feature) are
+#    standardized on their own.
+# 2. **Per-source PCA:** Separate PCA decompositions extract eigenvalues
+#    $\{\lambda_{ki}\}$ across source $k$'s $m_k$ non-constant columns.
+# 3. **Equal-variance ranking:** `Tabularizer` scores component $i$ of source $k$
+#    jointly by
 #
-# Using a single `predict_distribution()` pass inside `evaluate_multimodal`, we
-# pit frozen neural networks against the tabular catalog alone and weight-free
-# **classical encoders** (`image_statistics` and `text_hashing`) in `Table 1` and
-# `Figure 3A` (all scores follow Day 1's convention where lower `cde_loss`,
-# `crps`, `nll`, and `rmse` are better).
+# $$
+# s_{ki} = \frac{v_k}{m_k}\,\lambda_{ki},
+# $$
+#
+#    where $v_k$ is the source weight. Default `weights="equal"` sets $v_k = 1$,
+#    assigning every source an equal variance budget regardless of raw width (and
+#    forcing each source's top varying PC to $+\infty$ so no modality gets
+#    dropped), keeping the top `n_columns` (`120` by default) features for
+#    `LazyModel`. Missing item inputs propagate as `NaN` in their own PCs while
+#    missing tabular cells map to `0`.
+#
+# Using one `predict_distribution()` pass inside `evaluate_multimodal`, we check
+# whether frozen neural backbones beat the table alone and weight-free
+# classical encoders (`image_statistics` and `text_hashing`) in Table 1 and
+# Figure 3A (keeping Day 1's rule that lower `cde_loss`, `crps`, `nll`, and
+# `rmse` are better).
 
 # %% Define single-pass modality evaluator and baseline column maps
 def evaluate_multimodal(
@@ -1277,13 +1342,11 @@ plot_modality_ablation(
 # %% [markdown]
 # **Explore 2 (5 min): Individual Text Columns and Variance Weighting**
 #
-# - **Predict first:** Does `name` (100% present) beat `tagline` (~64% missing)
-#   and `themes` (~82% missing), and does equal-variance weighting
-#   (`weights="equal"`) outperform raw dimension-proportional weighting
-#   (`weights=None`)?
-# - **Edit & Run:** Add or reorder `EX_ARMS` and run to compare both the
-#   summary table and `Figure 3B`.
-# - **Check:** Compare `crps` and `nll` between `all_equal_wt` and `all_width_wt`.
+# Does a 100%-present film title (`name`) beat sparser fields like `tagline`
+# (64% missing) and `themes` (82% missing), and how much do `crps` and `nll`
+# shift when you switch from equal variance (`weights="equal"`) to raw
+# dimension-proportional weighting (`weights=None`)? Edit `EX_ARMS` and compare
+# all five configurations in Figure 3B.
 
 # %% Explore 2: test individual text columns and weighting rules (Fig 3B)
 EX_ARMS = {
@@ -1304,15 +1367,16 @@ plot_modality_ablation(ex_ablation, "Text column & variance-weighting ablation")
 # ---
 # ## 4. Design Choices: Budget, Adaptive Reducer, Ensembles, and Bagging
 #
-# With cached embeddings on disk, fitting new pipelines takes only seconds per
-# run. Below we examine four core architectural design levers in `lazy`.
+# With poster and text embeddings cached on disk, fitting downstream TFM
+# pipelines takes just seconds per run. That speed makes it easy to test the
+# main architectural choices inside `lazy`.
 #
 # ### 4A. The Column Budget (`n_columns`)
 #
-# In-context row/feature attention costs grow with table width, whereas trailing
-# principal components eventually inject noise. Sweeping `n_columns` across
-# `(16, 30, 60, 120)` exposes the accuracy vs. width sweet spot (`Figure 4A`:
-# left shows CRPS in blue; right shows RMSE in vermilion dashed).
+# Widening the fused table increases in-context attention cost quadratically in
+# feature count while trailing PCs eventually inject noise. Sweeping `n_columns`
+# across `(16, 30, 60, 120)` shows where density accuracy saturates (`Figure 4A`:
+# CRPS in blue on the left, RMSE in dashed vermilion on the right).
 
 # %% Sweep Tabularizer total column budget (Fig 4A)
 BUDGET_WIDTHS = (16, 30, 60, 120)
@@ -1330,29 +1394,33 @@ plot_budget_sweep(budget_df)
 # %% [markdown]
 # ### 4B. Episodic Adaptive Reducer (`AdaptiveReducer`)
 #
-# Unsupervised PCA keeps directions of maximal variance across embeddings, which
-# need not correlate best with the target $y$. `encoders.AdaptiveReducer`
-# freezes the centering offset $c$, pretrained encoders, and TFM weights,
-# initializes a block-sparse linear projection $W$ at PCA and residual weights
-# at $(B, b) = (0, 0)$ so step 0 equals exact PCA, and jointly optimizes
-# $\theta = (W, A, a, B, b)$ under Adam:
+# Unsupervised PCA keeps directions of high embedding variance even when they
+# miss film ratings $y$. `encoders.AdaptiveReducer` starts from those PCA
+# coordinates $h = W[z, t] - c$ (holding frozen encoders, centering offset $c$,
+# and TFM weights fixed) and adds a residual correction with one hidden layer:
 #
-# $$f_\theta(z, t, m) = (W[z, t] - c) + B \tanh(Ax + a) + b,$$
+# $$
+# f_\theta(z, t, m) = (W[z, t] - c) + B \tanh(Ax + a) + b,
+# $$
 #
-# where $x = [z, t, m]$ concatenates standardized embeddings $z$, standardized
-# tabular columns $t$, and a binary missingness mask $m \in \{0, 1\}^K$
-# (using shorthand `reducer="mlp"` selects default hyperparameters).
+# where $x = [z, t, m]$ stacks standardized embeddings $z$, standardized tabular
+# columns $t$, and binary missingness indicators $m \in \{0, 1\}^K$. Hidden
+# weights $(A, a)$ and output weights $(B, b)$ initialize at $(B, b) = (0, 0)$
+# so step 0 reproduces exact PCA, and Adam updates $\theta = (W, A, a, B, b)$
+# jointly (`reducer="mlp"` constructs `AdaptiveReducer` with default settings).
 # Inside `LazyPipeline.fit`, each Adam episode draws `query_size=256` training
-# queries $Q$ against cached support rows $S$ (`block_dropout=0.1` simulates
-# missing items) and minimizes the frozen TFM's proper score on $Q$ (NLL for
-# TabPFN, CRPS for TabICL). We set `n_steps=40, validate_every=5, patience=4`
-# (`n_estimators=2`) so early stopping can trigger cleanly on T4 while leaving
-# step 0 eligible (`best_step_`). Because $f_\theta$ shifts context coordinates
-# during training, the downstream `LazyModel` requires `transforms=("none",)`
-# and `outlier_threshold=None`, and all non-item tabular columns must be numeric
-# (`float64` compatible). Figure 4B pairs the episode train/validation curve
-# (`#0072B2` train, `#D55E00` validation, black dashed `best_step`) beside
-# held-out test CRPS bars (gray PCA-16 vs. teal Adaptive MLP).
+# queries $Q$ against cached context support rows $S$ (`block_dropout=0.1`
+# simulates missing items) and minimizes negative log-likelihood (`NLL`) through
+# the frozen TFM on $Q$.
+#
+# Next we set `n_steps=40, validate_every=5, patience=4` (`n_estimators=2`) so
+# early stopping finishes quickly on a T4 while keeping step 0 eligible
+# (`best_step_`). Because $f_\theta$ adapts context coordinates dynamically, the
+# downstream `LazyModel` requires `transforms=("none",)` and
+# `outlier_threshold=None`, and all non-item columns must be numeric (`float64`
+# compatible). Figure 4B pairs the episodic train/validation curves (blue train,
+# vermilion validation, dashed `best_step`) with held-out CRPS bars comparing
+# PCA-16 against the adaptive reduction.
 
 # %% Fit PCA-16 baseline on the numeric-remainder slice
 pca_16_num = lazy.make_pipeline(
@@ -1404,22 +1472,37 @@ plot_reducer_history(
 # %% [markdown]
 # ### 4C. Density Ensembles (`LazyEnsembleModel`: Geometric vs. Linear Pooling)
 #
-# Classical hash/statistics pipelines and pretrained transformer pipelines view
-# complementary features. `LazyEnsembleModel` pools full predicted densities
-# under two primary rules:
+# Classical text hashing / image summary pipelines and frozen transformer
+# pipelines pick up different clues. Inside `LazyEnsembleModel`, we blend full
+# predicted densities under geometric or linear mixture rules:
 #
 # - **Geometric pooling (`pooling="geometric"`, default):**
-#   $$p_{\text{geo}}(y) \propto \prod_k \bigl(p_k(y) + \epsilon\bigr)^{w_k},$$
+#
+# $$
+# p_{\text{geo}}(y) \propto \prod_k \bigl(p_k(y) + \epsilon\bigr)^{w_k},
+# $$
+#
 #   multiplying densities to sharpen consensus peaks.
 # - **Linear mixture pooling (`pooling="linear"`):**
-#   $$p_{\text{lin}}(y) = \sum_k w_k\, p_k(y),$$
-#   preserving uncertainty across distinct hypotheses (and ideal for test-time
-#   rotation/flip averaging with `lazy.augment.Dihedral`).
 #
-# Notice we unpack the fitted single arms directly from `ens_geo.named_estimators_`
-# instead of refitting identical pipelines separately, evaluate all four with
-# one `predict_distribution()` call each (`Table 2`), check joint calibration
-# (`Figure 4C`), and inspect two zoomed test film PDFs (`Figure 4D`).
+# $$
+# p_{\text{lin}}(y) = \sum_k w_k\, p_k(y),
+# $$
+#
+#   preserving uncertainty across distinct hypotheses (and a natural fit for
+#   test-time flip/rotation averaging with `lazy.augment.Dihedral`).
+#
+# Because the pretrained pipeline leads the classical pipeline on its own, giving
+# it twice the weight (`weights=[1, 2]`) lets `Geometric pool (1:2)` pull in
+# complementary word-hashing and color statistics while nudging ahead of both
+# individual arms (`RMSE` `0.3403` vs. `0.3415`, `CRPS` `0.1812` vs. `0.1816`,
+# `NLL` `0.2459` vs. `0.2463`, and `CDE loss` `-1.0013` vs. `-1.0008`), though
+# those `0.0004` to `0.0012` gains come at ~12x prediction latency (`8.5 s` vs.
+# `0.70 s` because classical hashing/image statistics run in `7.7 s`), and
+# `Linear pool (1:2)` tracks right beside it (`Table 2`). Unpacking
+# `ens_geo.named_estimators_` scores both arms without refitting, alongside
+# joint calibration (`Figure 4C`) and zoomed PDFs on two test films
+# (`Figure 4D`).
 
 # %% Fit classical + pretrained geometric and linear ensembles
 release_models(globals(), ["pca_16_num", "adaptive_pipe"])
@@ -1438,7 +1521,7 @@ def build_pool(pooling_rule: str) -> lazy.LazyEnsembleModel:
         ),
     ]
     return lazy.LazyEnsembleModel(
-        members, pooling=pooling_rule, random_state=SEED
+        members, pooling=pooling_rule, weights=[1, 2], random_state=SEED
     )
 
 
@@ -1453,8 +1536,8 @@ film_idx = [0, 1]
 for label, est in [
     ("Classical", pipe_classical),
     ("Pretrained", pipe_pretrained),
-    ("Geometric pool", ens_geo),
-    ("Linear pool", ens_lin),
+    ("Geometric pool (1:2)", ens_geo),
+    ("Linear pool (1:2)", ens_lin),
 ]:
     t0 = time.perf_counter()
     dist_e = est.predict_distribution(X_qry)
@@ -1476,10 +1559,10 @@ plot_ensemble_pdfs(
 # %% [markdown]
 # ### 4D. Context Bagging (`bag_size`) *(Optional Skip A)*
 #
-# Full self-attention grows quadratically with context size across ensemble
-# members. Passing `bag_size` samples a random subset of context rows without
-# replacement per ensemble member (`n_estimators` bags total), cutting runtime
-# while adding ensemble diversity (`Figure 4E`).
+# Because self-attention scales quadratically with context rows, large tables
+# slow down fast. Setting `bag_size` draws a random subset without replacement
+# per ensemble estimator (`n_estimators` bags total), cutting runtime while
+# trading a little single-bag capacity (`Figure 4E`).
 
 # %% Test runtime vs accuracy trade-off of context bagging (Fig 4E)
 release_models(
@@ -1512,26 +1595,26 @@ plot_bag_tradeoff(bag_df)
 # ---
 # ## 5. Multimodal Visualization and Interpretability
 #
-# Day 1's `lazy.interp` tools transfer directly onto multimodal `LazyPipeline`
-# objects:
+# Everything in Day 1's `lazy.interp` toolbox carries straight onto multimodal
+# `LazyPipeline` models. Calling `interp.stages(pipe)` lists traversable
+# pipeline boundaries (`"input"`, `"tabularizer['name']"`,
+# `"tabularizer['tagline']"`, `"tabularizer['themes']"`,
+# `"tabularizer['poster']"`, `"tabularizer"`), while
+# `interp.groups_by(pipe, X, by="modality")` bundles raw columns into
+# `"tabular"`, `"image"`, and `"text"` so permutation importance scores each
+# modality as a unit (`Figure 5A`).
 #
-# - `interp.stages(pipe)` inspects traversable pipeline boundaries (`"input"`,
-#   `"tabularizer['poster']"`, `"tabularizer[*]"`, `"tabularizer"`).
-# - `interp.groups_by(pipe, X, by="modality")` partitions raw columns into
-#   `"tabular"`, `"image"`, and `"text"` so permutation importance measures the
-#   gain contributed by each modality (`Figure 5A`).
-# - **End-to-end differentiable pixel and token cards (`plotting.plot_row`):**
-#   When the final `LazyModel` uses `transforms=("none",)` and
-#   `outlier_threshold=None` on numeric remainder columns, autograd propagates
-#   through TabPFN (cached constant context), PCA, DINOv2 pixel patches, and E5
-#   word tokens (`Figure 5B`). Because `image.Pretrained` builds its pixel-wise
-#   context-mean baseline over uniform image shapes (and Letterboxd mixes 15
-#   posters sized `(230, 344)` into 12,549 sized `(230, 345)`), we filter
-#   `X_ctx_grad` and `demo_row` to `(230, 345)` posters and call
-#   `explain(..., method="gradient")` **one row at a time** (`iloc[[demo_row]]`)
-#   to keep autograd VRAM small. Setting `through_encoders=False` in
-#   `explain_context` differentiates at cached embeddings rather than keeping
-#   thousands of raw context posters in VRAM (`Figure 5C`).
+# For pixel- and word-level query explanations (`plotting.plot_row`, `Figure 5B`),
+# setting `transforms=("none",)` and `outlier_threshold=None` on `LazyModel`
+# lets autograd differentiate a test query backwards through TabPFN, PCA,
+# DINOv2 pixel patches, and E5 word tokens. Because `image.Pretrained` builds a
+# shared-shape context-mean baseline across posters (and 15 Letterboxd posters
+# have shape `(230, 344)` instead of `(230, 345)`), we filter `X_ctx_grad` and
+# `demo_row` to `(230, 345)` posters and explain one query at a time
+# (`iloc[[demo_row]]`) so T4 autograd VRAM stays bounded. For context rows
+# (`Figure 5C`), setting `through_encoders=False` in `explain_context`
+# differentiates cached embeddings instead of keeping raw context posters on
+# GPU.
 
 # %% Reclaim VRAM, inspect stages, and attribute scores by modality (Fig 5A)
 release_models(
@@ -1564,21 +1647,19 @@ mod_plot = mod_expl.plot(["crps", "nll"], uncertainty="bootstrap")
 plt.show()
 
 # %% [markdown]
-# Now we release `base_pipe`, fit a smooth numeric-remainder pipeline
+# After releasing `base_pipe`, we fit a smooth numeric-remainder pipeline
 # `grad_pipe` (`N_GRAD_CTX = 300`, `n_columns=30`, `n_estimators=2`,
-# `mixed_precision=False`) sized cleanly for 15 GB T4 VRAM during uncached
-# context backpropagation, and draw two diagnostic exhibits on a held-out film
-# whose poster and text columns are populated:
+# `mixed_precision=False`) sized for 15 GB T4 VRAM during query backpropagation on
+# a uniform-size test film whose poster and text fields are present.
 #
-# - **Figure 5B (`plotting.plot_row`):** Top summary bars decompose positive
-#   (solid), negative (hatched), and net (dark tick) modality impacts; lower
-#   panels shade $14\times 14$-pixel image patches, E5 word/token boxes, and
-#   tabular feature bars in diverging positive/negative colors.
-# - **Figure 5C (`ctx_expl.plot_neighbors`):** Compares the same film against
-#   up to three positive and three negative training context films (up to six
-#   neighbor strips total). Notice `lazy` warns under TabPFN v3.5 that context
-#   ranks have zero gradient, so gradient attributions trace continuous values
-#   while exact leave-one-out (`method="loo"`) captures rank effects too.
+# On `plotting.plot_row` (`Figure 5B`), the top bars break out positive (solid),
+# negative (hatched), and net (dark tick) impacts per modality above shaded
+# $14 \times 14$-pixel poster patches, E5 text token boxes, and tabular feature
+# bars. Next, `ctx_expl.plot_neighbors` (`Figure 5C`) places the query film above
+# up to three positive- and three negative-influence training films (up to seven
+# strips total). Gradient context attributions warn about zero-derivative rank
+# transforms in TabPFN v3.5, tracing continuous embedding effects while
+# leave-one-out (`method="loo"`) captures discrete rank jumps too.
 
 # %% Fit differentiable multimodal pipeline on uniform-size posters
 release_models(globals(), ["base_pipe"])
@@ -1648,14 +1729,14 @@ plt.show()
 # ---
 # ## 6. Full-Split Evaluation and the Astronomy Multimodal Bridge
 #
-# ### 6A. Fitting Every Training Film (`8,376` Context -> `4,188` Queries)
+# ### 6A. Fitting Every Training Film (8,376 Context to 4,188 Queries)
 #
-# Clearing earlier models first, we fit `final_pipe` (`n_estimators=4`) across
-# all `8,376` training films, score all `4,188` queries in a **single**
-# `predict_distribution()` forward pass (`Table 3`), verify full-split median
-# agreement and calibration (`Figure 6A`: left median vs. truth, center PIT
-# histogram, right empirical coverage), and inspect the four test films
-# receiving the widest 68% credible intervals (`Figure 6B`).
+# Freeing the earlier pipelines first, we scale `final_pipe` (`n_estimators=4`)
+# up to all 8,376 training films and score all 4,188 test films in one
+# `predict_distribution()` forward pass (`Table 3`). Figure 6A puts median
+# predictions beside truth alongside the PIT histogram and empirical coverage,
+# while Figure 6B shows the four test films carrying the widest 68% credible
+# intervals.
 
 # %% Fit full-split multimodal TabPFN and score 4,188 queries (Table 3)
 release_models(globals(), ["base_pipe", "grad_pipe"])
@@ -1692,44 +1773,43 @@ release_models(globals(), ["final_pipe"])
 # %% [markdown]
 # ### 6B. Astronomy Bridge I: Dynamic Range on Galaxy Cutouts
 #
-# Why do frozen vision encoders work well out of the box on 8-bit posters yet
-# stall near **image-only** normalized median absolute deviation scatter
-# $\sigma_{\mathrm{NMAD}} = 1.4826\,\mathrm{median}(|e_i - \mathrm{median}(e_i)|) \approx 0.021$
-# to $0.027$ (where $e_i = (\hat{z}_i - z_i)/(1+z_i)$) on SDSS photometric
-# redshifts without catalog photometry or a domain-trained encoder (compared
-# with $\approx 0.014$ combining frozen Zoobot with catalog colors and $\approx
-# 0.011$ with a trained CNN bottleneck on the same split)? Two separate
-# mechanisms limit frozen cutout embeddings:
+# Frozen vision encoders work well out of the box on 8-bit movie posters, yet
+# raw astronomical cutouts expose their limits. Defining the normalized redshift
+# residual $e_i = (\hat{z}_i - z_i)/(1 + z_i)$ and scatter
+# $\sigma_{\mathrm{NMAD}} = 1.4826\,\mathrm{median}(|e_i - \mathrm{median}(e_i)|)$,
+# image-only models in our companion SDSS photo-$z$ benchmark stall around
+# $\sigma_{\mathrm{NMAD}} \approx 0.021$ to $0.027$ ($\approx 0.025$ for
+# unclipped DINOv2). Pairing frozen Zoobot with catalog photometry reaches
+# $\approx 0.014$, and training a domain CNN bottleneck reaches $\approx 0.011$.
+# Why does a frozen vision backbone plateau there?
 #
-# 1. **Global flux clipping (`stretch="context"`):** Astronomical fluxes span
-#    orders of magnitude between compact galaxy cores and faint outskirts, so
-#    shared percentile scaling clips bright cores and degrades core photometry.
-# 2. **Natural-image pretraining mismatch:** Even without clipping (`stretch="item"`,
-#    or unclipped DINOv2 near image-only $\sigma_{\mathrm{NMAD}} \approx 0.025$),
-#    generic encoders were never trained to preserve calibrated multi-band flux
-#    ratios and subtle color gradients.
+# Astronomical cutouts span orders of magnitude in flux between bright cores
+# and faint outskirts. Shared scaling (`stretch="context"`) across a whole survey
+# clips bright galaxy cores and corrupts central photometry. Even without
+# clipping (`stretch="item"`), generic natural-image backbones were never trained
+# to preserve quantitative multi-band flux ratios and faint color gradients.
 #
-# Inspect `lazy.image.Pretrained`'s two float-cutout scaling modes on 20
-# synthetic `64x64x3` $gri$ cutouts spanning three decades in flux (`Figure 6C`:
-# left shows $\log_{10}$ flux, center applies `stretch="item"` per galaxy, and
-# right applies `stretch="context"` globally):
+# Figure 6C compares `lazy.image.Pretrained`'s floating-point cutout modes on 20
+# synthetic `64x64x3` $gri$ galaxies spanning three orders of magnitude in flux
+# (showing $\log_{10}$ flux on the left, per-galaxy `stretch="item"` in the
+# center, and global `stretch="context"` on the right):
 #
-# - **`stretch="item"` (default):** Scales each galaxy independently to its own
-#   1st and 99th flux percentiles and appends `("low", "high")` per band (`6`
-#   metadata columns) so overall flux and color remain visible to the TFM even
-#   though the image tower sees contrast-normalized patterns.
-# - **`stretch="context"`:** Fits one shared 1st to 99th percentile range
-#   across all context images (`zoobot_ctx.bounds_`), preserving relative galaxy
-#   brightness inside the image tower while clipping bright cores (recorded by
-#   default appended `("mean", "std", "clipped")` columns and
+# - **`stretch="item"` (default):** Rescales each galaxy independently to its own
+#   1st and 99th flux percentiles and appends per-band `("low", "high")`
+#   bounds (6 metadata columns) so overall brightness and color stay visible to
+#   the TFM even after the image tower contrast-normalizes each cutout.
+# - **`stretch="context"`:** Fits a single shared 1st to 99th percentile box
+#   across the training context (`zoobot_ctx.bounds_`), letting the image tower
+#   see relative brightness directly at the price of clipping bright cores
+#   (logged via appended `("mean", "std", "clipped")` features and
 #   `zoobot_ctx.clipped_`).
 #
-# Notice in the comparison table below how `zoobot-encoder-convnext_nano` tracks
-# `item_high1` under `"item"` while exposing exact per-band `clipped_` saturation
-# fractions under `"context"`. When labeled astronomy samples reach $N \gtrsim
-# 3\text{k}$ and raw linear/asinh fluxes drive the signal, `lazy.encoders.Network`
-# paired with `lazy.encoders.Supervised` trains a custom CNN bottleneck directly
-# on the cutouts before handing embeddings to a frozen TFM.
+# Watch how `zoobot-encoder-convnext_nano` tracks `item_high1` under `"item"`
+# while recording exact per-band `clipped_` saturation fractions under
+# `"context"`. Once labeled astronomical samples reach $N \gtrsim 3{,}000$ and
+# calibrated fluxes drive the signal, switching to `lazy.encoders.Network` +
+# `lazy.encoders.Supervised` trains a lightweight CNN bottleneck straight on the
+# raw cutouts before handing embeddings to the frozen TFM.
 
 # %% Synthetic galaxy cutout dynamic-range comparison + Zoobot stretch check (Fig 6C)
 syn_cutouts, syn_peaks = make_synthetic_galaxy_cutouts(20, rng)
@@ -1768,18 +1848,15 @@ show_table(zoo_df.iloc[[0, 5, 10, 15, 19]], decimals=4)
 # %% [markdown]
 # ### 6C. Astronomy Bridge II: Time Series and `plasticc_ddf`
 #
-# `lazy` also ships `plasticc_ddf` (`32,699` simulated extragalactic LSST Deep
-# Drilling Field transients with six 1-D flux arrays `flux_u..flux_y` plus
-# host galaxy photometry and true redshift `true_z`, ~306 MB cached download on
-# first use). Toggle `RUN_PLASTICC = True` after the workshop to compare
-# `time_statistics` against `chronos-bolt-small` under consistent `cde_loss`,
-# keeping two domain constraints in mind:
-#
-# 1. `load_dataset("plasticc_ddf")` has no suite split (`split=True` is unsupported;
-#    use `sklearn.model_selection.train_test_split`).
-# 2. `lazy.time` currently treats series as evenly sampled 1-D arrays, leaving
-#    irregular MJD cadences and measurement errors for domain-specific feature
-#    engineering.
+# `lazy` also includes `plasticc_ddf`, holding `32,699` simulated LSST Deep
+# Drilling Field transients with six 1-D light curves (`flux_u..flux_y`), host
+# galaxy photometry, and true redshift `true_z` (~306 MB on first download).
+# Set `RUN_PLASTICC = True` after the workshop to compare `time_statistics`
+# against `chronos-bolt-small` under `cde_loss`. Unlike MulTaBench, `plasticc_ddf`
+# has no fixed suite split (`split=True` raises an error, so split manually with
+# `train_test_split`), and `lazy.time` currently encodes light curves as evenly
+# spaced 1-D arrays, leaving irregular cadences and flux uncertainties for
+# hand-crafted domain features.
 
 # %% Optional PLAsTiCC DDF light-curve benchmark (off by default)
 release_models(globals(), ["final_pipe"])
@@ -1826,14 +1903,11 @@ if RUN_PLASTICC:
 # %% [markdown]
 # **Explore 3 (5 min, *Optional Skip B*): Benchmark Another MulTaBench Table**
 #
-# - **Predict first:** Does adding encoded text (`"multabench_chocolate_bar_ratings"`,
-#   1,795 rows) or product photos (`"multabench_mango_mass"`, 546 rows) beat the
-#   plain tabular columns once you normalize modalities via `Tabularizer`?
-# - **Edit & Run:** Change `EX_MTB_DATASET` below (also try `"multabench_rotten_tomatoes"`)
-#   and inspect the score table alongside modality permutation importance bars
-#   (`Figure 6D`, CRPS on left and NLL on right).
-# - **Check:** Verify both whether multimodal fusion lowers CRPS and which
-#   modality (`text`/`image` vs. `tabular`) dominates `groups_by`.
+# Swap `EX_MTB_DATASET` between text-plus-table datasets
+# (`"multabench_chocolate_bar_ratings"`, 1,795 rows of structured maker and bean
+# notes, or `"multabench_rotten_tomatoes"`) and product photos
+# (`"multabench_mango_mass"`, 546 rows) to test whether `Tabularizer` fusion beats
+# tabular columns alone and see which modality carries `groups_by` in Figure 6D.
 
 # %% Explore 3: benchmark another MulTaBench table and modality importance (Fig 6D)
 release_models(globals(), ["final_pipe", "m_tab_ex", "m_mm_ex"])
@@ -1857,27 +1931,20 @@ release_models(globals(), ["m_mm_ex"])
 
 # %% [markdown]
 # ---
-# ## 7. Recap and Multimodal Quick Reference
+# ## 7. Wrapping Up
 #
-# ### Four Takeaways From Day 2
+# Frozen pretrained embeddings carry a long way once you respect their geometry
+# and combine them carefully with tabular covariates. Across Letterboxd,
+# equal-variance balancing in `Tabularizer` keeps high-dimensional embeddings
+# from crowding out compact tabular signals, while weighted pooling
+# (`weights=[1, 2]`) edges slightly ahead of the pretrained pipeline alone and
+# `AdaptiveReducer` recovers nonlinear target signal at compact widths without
+# touching backbone weights.
 #
-# 1. **High-dimensional embeddings need geometry checks:** Real frozen image
-#    and text vectors depart sharply from the $1/\sqrt{d}$ isotropic shell and
-#    spread predictive signal across many principal components rather than two.
-# 2. **`Tabularizer` balances modalities without weight fine-tuning:** Equal-variance
-#    cross-source PCA (`weights="equal"`) prevents wide embeddings from drowning
-#    tabular features while propagating missing items cleanly as `NaN`s.
-# 3. **Targeted adaptation and pooling sharpen densities:** `AdaptiveReducer`
-#    jointly adapts its PCA-initialized linear projection and residual MLP
-#    through the frozen TFM (falling back to PCA at step 0 if validation loss
-#    does not improve), `LazyEnsembleModel` pools
-#    complementary arms geometrically or linearly, and `groups_by` + `plot_row`
-#    attribute predictions right back to pixels and tokens.
-# 4. **Domain physics governs encoder choice:** Frozen vision/text backbones
-#    boost natural multimodal tables right away, whereas wide astronomical flux
-#    dynamic range requires checking `stretch="item"` vs. `"context"` metadata
-#    and switching to `lazy.encoders.Network` + `Supervised` once labeled samples
-#    reach $N \gtrsim 3\text{k}$.
+# **Checklist before trusting a multimodal `lazy` pipeline:**
+# - **Inspect embeddings before modeling:** Check cosine concentration against $1/\sqrt{d}$, plot variance scree across PCs, and run a fast $k$-NN probe so you know whether signal actually sits in the representation.
+# - **Normalize modalities before tuning ensembles:** Use `Tabularizer` with `weights="equal"`, sweep `n_columns`, test `AdaptiveReducer` (`reducer="mlp"`) at tight column budgets when target structure differs from top variance axes, and weight ensemble members (`weights=[1, 2]` on Letterboxd) when one arm leads.
+# - **Audit domain physics and attribution shapes:** Verify uniform pixel shapes before query-gradient `plot_row`, use `groups_by` and `explain_context(..., through_encoders=False)` for cheap context attribution, and switch to `stretch` metadata or `encoders.Network` + `Supervised` on dynamic-range astronomical images once $N \gtrsim 3{,}000$.
 #
 # ### Day 2 API Reference
 #
@@ -1885,10 +1952,11 @@ release_models(globals(), ["m_mm_ex"])
 # |---|---|
 # | `encoders.get_encoder("image" / "text" / "time")` | Pretrained or classical encoder with disk embedding cache |
 # | `lazy.Tabularizer(modalities, n_columns=120, weights="equal")` | Equal-variance PCA fusion of items + table |
-# | `encoders.AdaptiveReducer(n_steps=40)` (`reducer="mlp"`) | Episodic residual MLP trained through frozen TFM (`transforms=("none",), outlier_threshold=None`) |
-# | `interp.groups_by(pipe, X, by="modality")` | Group attributions cleanly into `image`, `text`, `time`, and `tabular` |
+# | `encoders.AdaptiveReducer(n_steps=40)` (`reducer="mlp"`) | Episodic projection + residual MLP trained through frozen TFM (`transforms=("none",), outlier_threshold=None`) |
+# | `interp.groups_by(pipe, X, by="modality")` | Group attributions by `"image"`, `"text"`, `"time"`, and `"tabular"` |
 # | `plotting.plot_row(...)` / `ctx.plot_neighbors(...)` | Pixel patches, shaded tokens, tabular bars, and influential context strips |
-# | `encoders.Network(cnn, train=encoders.Supervised())` | Wrap and train a custom domain PyTorch backbone cleanly inside `Tabularizer` |
+# | `encoders.Network(cnn, train=encoders.Supervised())` | Wrap and train a custom domain PyTorch backbone inside `Tabularizer` |
 #
-# Further details on custom networks, time series, and multimodal benchmarks
-# live in the [lazy encoders guide](https://lazy-tfm.readthedocs.io/en/latest/guide/encoders.html).
+# Additional examples for custom PyTorch encoders, time series, and multimodal
+# benchmarks are collected in the
+# [lazy encoders guide](https://lazy-tfm.readthedocs.io/en/latest/guide/encoders.html).
