@@ -869,7 +869,10 @@ def benchmark_multabench_dataset(
         fitted multimodal pipeline, and the loaded test dataset.
     """
     tr_ex, te_ex = datasets.load_dataset(dataset_name, split=True)
-    ex_items = dict(tr_ex.modalities)
+    ex_items = {
+        col: IMAGE_ENCODER if kind == "image" else kind
+        for col, kind in tr_ex.modalities.items()
+    }
     x_tab_tr = tr_ex.X.drop(columns=list(ex_items)).select_dtypes(
         exclude=["datetime", "datetimetz"]
     ).copy()
@@ -987,7 +990,14 @@ X_ctx = train.X.iloc[ctx_pos].reset_index(drop=True)
 y_ctx = train.y[ctx_pos]
 X_qry = test.X.iloc[qry_pos].reset_index(drop=True)
 y_qry = test.y[qry_pos]
-MODALITIES = dict(train.modalities)
+# This notebook's text describes DINOv2-small, so pin it rather than rely
+# on lazy's default image network, which may change.
+IMAGE_MODEL = "dinov2-with-registers-small"
+IMAGE_ENCODER = encoders.get_encoder("image", model=IMAGE_MODEL)
+MODALITIES = {
+    col: IMAGE_ENCODER if kind == "image" else kind
+    for col, kind in train.modalities.items()
+}
 
 cat_dtypes = ["category", "object", "string"]
 non_item_cats = [
@@ -1014,7 +1024,8 @@ print(
 #
 # `lazy`'s built-in pretrained and classical encoders span three modalities:
 #
-# - **Image (`"image"` -> `dinov2-with-registers-small`, $d=384$):** plus
+# - **Image (`"image"`; this notebook pins `dinov2-with-registers-small`
+#   as `IMAGE_MODEL`, $d=384$):** plus
 #   `dinov2-large` ($1024$), `siglip2-base-patch16-224` ($768$),
 #   `clip-vit-base-patch16` ($512$), and galaxy morphology backbone
 #   `zoobot-encoder-convnext_nano` ($640$), alongside weight-free
@@ -1037,7 +1048,7 @@ print(
 for mod in ("image", "text", "time"):
     print(f"{mod:5s} encoders:", encoders.list_encoders(mod))
 
-image_encoder = encoders.get_encoder("image")
+image_encoder = encoders.get_encoder("image", model=IMAGE_MODEL)
 t0 = time.perf_counter()
 poster_full = image_encoder.fit_transform(X_ctx["poster"])
 cold_s = time.perf_counter() - t0
@@ -1251,7 +1262,7 @@ classical_map = {
 arms = {
     "table": {},
     "table + text": text_cols,
-    "table + poster": {"poster": "image"},
+    "table + poster": {"poster": IMAGE_ENCODER},
     "table + classical": classical_map,
     "table + text + poster": MODALITIES,
 }
