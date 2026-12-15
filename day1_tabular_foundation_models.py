@@ -27,43 +27,34 @@
 #
 # > **TL;DR:** Tabular foundation models give you full, calibrated conditional
 # > densities $p(y \mid x)$ in one forward pass with zero task-specific training
-# > loop. Today we build intuition for when that in-context Bayesian inference
-# > works, watch it fail under extrapolation and selection bias, score and
-# > ensemble full distributions with `lazy`, and probe what predictions depend
-# > on with `lazy.interp`.
+# > loop. Today we build intuition for when in-context Bayesian inference works,
+# > watch it fail under extrapolation and selection bias, score and ensemble
+# > full distributions with `lazy`, and probe predictions with `lazy.interp`.
 #
-# Most supervised ML pipelines start by compressing a training table into model
-# weights over an optimization loop, then throw those raw training rows away
-# before test time. Tabular foundation models (TFMs) invert that setup.
-# Once pretrained offline on millions of synthetic datasets, a frozen model
-# reads your labeled rows directly as **context** alongside unlabeled **query**
-# rows and predicts a full conditional probability density $p(y \mid x)$ for
-# continuous targets $y \in \mathbb{R}$ given feature vector
-# $x \in \mathbb{R}^d$ in a single forward pass.
+# Standard ML pipelines compress a training table into model weights during
+# optimization and discard raw training rows at test time. Tabular foundation
+# models (TFMs) invert that setup: pretrained offline on synthetic tables, a
+# frozen network reads labeled **context** rows directly alongside unlabeled
+# **query** rows and outputs $p(y \mid x)$ in a single forward pass. Here we
+# slow down and poke at real code with [`lazy`](https://lazy-tfm.readthedocs.io),
+# which wraps seven TFM backends (`tabpfn`, `tabicl`, `limix`, `tabfm`, `kumo`,
+# `causilo`, and `seldon`) behind one scikit-learn interface.
 #
-# The accompanying TAP colloquium showed how far in-context inference stretches on
-# astronomical catalogs. Here we slow down, poke at code, and test how `lazy`
-# behaves across synthetic puzzles and real tabular benchmarks.
-# [`lazy`](https://lazy-tfm.readthedocs.io) wraps seven TFM backends (`tabpfn`,
-# `tabicl`, `limix`, `tabfm`, `kumo`, `causilo`, and `seldon`) behind a single
-# scikit-learn interface while adding native distribution objects, proper scoring
-# rules, log-safe grid transforms, and interpretability tools.
-#
+# %% [markdown]
 # ## Workshop Roadmap (90 Minutes)
 #
 # | Block | Time | Core Focus | Key Artifact |
 # |---|---|---|---|
 # | **0. Setup and Helpers** | 0:00 to 0:08 | Colab T4 switch, install, hardware check, and display helpers | GPU diagnostics and estimator registry |
-# | **1. How TFMs Work** | 0:08 to 0:28 | Chirp gap puzzle, `predict_distribution()`, SCM pretraining, proper scores, extrapolation limit, **Explore 1** | **Fig 1A, Table 1, Fig 1B, Fig 1C** |
+# | **1. How TFMs Work** | 0:08 to 0:28 | Chirp gap puzzle, `predict_distribution()`, PPD & scoring demos, extrapolation limit, **Explore 1** | **Fig 1A to 1E, Table 1** |
 # | **2. `lazy` API & Grids** | 0:28 to 0:46 | Pinned `TabArena` / `CTR23` splits, 5-model `tabarena_houses` weighted pool, `Grid` log transform *(Optional Skip A)*, **Explore 2** | **Table 2, Table 3, Fig 2A to 2D** |
 # | **3. Shift & Efficiency** | 0:46 to 1:05 | Sample-efficiency curve vs. GBT, covariate-shift diagnosis, 150-row in-context repair, **Explore 3** | **Fig 3A, Table 4, Fig 3B, Fig 3C** |
 # | **4. `lazy.interp`** | 1:05 to 1:27 | `houses` permutation/groups/`buildup`, method guide, `concrete` LOCO/Shapley/IG/`explain_context`, **Explore 4** *(Skip B)* | **Fig 4A to 4F, Table 5, Table 6** |
 # | **5. Optional DC1 Photo-$z$** | Post-workshop | Real LSST DESC DC1 photometric redshifts (`RUN_DC1 = False`, ~1 GB Zenodo download) | `diagnostic_panel`, biased-split repair |
 # | **6. Wrapping Up** | 1:27 to 1:30 | Practical takeaways, API quick reference, and Day 2 preview | Checklist and cheat sheet |
 #
-# Cells labeled **Explore** are short 5-minute detours. Make a quick guess
-# before hitting run, tweak the uppercase `EX_*` settings, and see whether the
-# output distributions back up your intuition.
+# Cells labeled **Explore** are short 5-minute detours: make a quick guess before
+# hitting run, edit the uppercase `EX_*` settings, and compare outputs.
 
 # %% [markdown]
 # ## 0. Setup, Hardware Check, and Helpers
@@ -96,6 +87,7 @@ if "google.colab" in sys.modules:
 import os
 import sys
 
+# Preserve Array API mode across Colab restarts before scipy/sklearn load.
 if "scipy" in sys.modules and os.environ.get("SCIPY_ARRAY_API") != "1":
     print(
         "WARNING: scipy was already imported without SCIPY_ARRAY_API=1. "
@@ -112,6 +104,7 @@ try:
 except ImportError:  # Running as a plain terminal script without IPython.
     ipython_display = None
 
+# Core lazy modules alongside sklearn/PyTorch baselines.
 import lazy
 from lazy import datasets
 from lazy import interp
@@ -128,9 +121,10 @@ from sklearn import linear_model
 from sklearn import pipeline
 from sklearn import preprocessing
 import tabpfn
-from tabpfn import utils as tabpfn_utils
+from tabpfn import utils as tabpfn_utils  # Needed by lazy TabPFN device lookup.
 import torch
 
+# Fix deterministic RNG state and configure Okabe-Ito colorblind-safe plots.
 SEED = 42  # Shared deterministic seed across splits, models, and draws.
 rng = np.random.default_rng(SEED)
 
@@ -146,6 +140,7 @@ OKABE_ITO = [
 plotting.use_style(palette=OKABE_ITO)
 plt.rcParams["figure.dpi"] = 110
 
+# Check GPU availability, installed versions, and registered backends.
 device_name = (
     f"{torch.cuda.get_device_name(0)} "
     f"({torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB VRAM)"
@@ -871,44 +866,152 @@ def score_chirp_indomain(seed: int = 42) -> dict[str, float | str]:
     free_gpu_memory()
     return row_id
 
+
+def gaussian_pdf(
+    x: npt.NDArray[np.float64],
+    mean: float,
+    std: float,
+) -> npt.NDArray[np.float64]:
+    """Evaluates a 1-D Gaussian density on grid ``x``."""
+    return np.exp(-0.5 * ((x - mean) / std) ** 2) / (std * np.sqrt(2.0 * np.pi))
+
+
+def plot_ppd_gap_intuition(
+    x_grid: npt.NDArray[np.float64],
+    curves: npt.NDArray[np.float64],
+    y_grid: npt.NDArray[np.float64],
+    pdf_edge: npt.NDArray[np.float64],
+    pdf_gap: npt.NDArray[np.float64],
+    x_obs: npt.NDArray[np.float64],
+    y_obs: npt.NDArray[np.float64],
+    gap_mid: float,
+) -> None:
+    """Plots candidate curves across a gap beside marginalized edge/gap slices.
+
+    Args:
+        x_grid: Dense horizontal grid over the gap region, shape (n_x,).
+        curves: Sampled mechanism curves matching edges, shape (n_m, n_x).
+        y_grid: Target grid coordinates, shape (n_y,).
+        pdf_edge: Density slice near dense context points, shape (n_y,).
+        pdf_gap: Marginalized bimodal density at ``gap_mid``, shape (n_y,).
+        x_obs: Observed context x locations outside gap, shape (n_obs,).
+        y_obs: Observed context targets matching ``x_obs``, shape (n_obs,).
+        gap_mid: Center x coordinate of the gap slice.
+    """
+    fig, (ax0, ax1) = plt.subplots(
+        1, 2, figsize=(9.6, 3.3), layout="constrained"
+    )
+    for idx, curve in enumerate(curves):
+        col = "#0072B2" if idx % 2 == 0 else "#D55E00"
+        ax0.plot(x_grid, curve, color=col, alpha=0.55, lw=1.4)
+    ax0.scatter(
+        x_obs, y_obs, color="#000000", s=24, zorder=4, label="Context edge"
+    )
+    ax0.axvline(gap_mid, color="0.45", ls="--", lw=1.0, label="Gap midpoint")
+    ax0.set(xlabel="x", ylabel="y", title="Consistent edge curves diverge")
+    ax0.legend(fontsize=8, frameon=False)
+
+    ax1.plot(y_grid, pdf_edge, color="#0072B2", lw=2.0, label="Near data")
+    ax1.plot(y_grid, pdf_gap, color="#D55E00", lw=2.0, label="Gap midpoint")
+    ax1.fill_between(y_grid, pdf_gap, color="#D55E00", alpha=0.16)
+    ax1.set(
+        xlabel="y", ylabel="Density", title="Marginalizing surviving curves"
+    )
+    ax1.legend(fontsize=8, frameon=False)
+    plt.show()
+
+
+def plot_scoring_and_pit_demo(
+    y_centers: npt.NDArray[np.float64],
+    densities: Mapping[
+        str, tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]
+    ],
+    y_star: float,
+    score_df: pd.DataFrame,
+) -> None:
+    """Plots identical-mean toy densities, proper scores, and PIT shapes.
+
+    Args:
+        y_centers: Shared evaluation grid centers, shape (n_bins,).
+        densities: Mapping ``{label: (pdf_1d, pit_draws)}`` per regime.
+        y_star: Realized scalar observation highlighted on density panel.
+        score_df: Summary table indexed by label with ``crps``, ``nll``,
+            and ``cde_loss``.
+    """
+    palette = ["#0072B2", "#D55E00", "#009E73"]
+    fig, (ax0, ax1) = plt.subplots(
+        1, 2, figsize=(9.8, 3.6), layout="constrained"
+    )
+    bins = np.linspace(0.0, 1.0, 13)
+    for (label, (pdf_1d, pit_draws)), col in zip(
+        densities.items(), palette, strict=True
+    ):
+        ax0.plot(y_centers, pdf_1d, color=col, lw=1.9, label=label)
+        ax1.hist(
+            pit_draws, bins=bins, density=True, histtype="step", lw=1.9,
+            color=col, label=label,
+        )
+
+    ax0.axvline(
+        y_star, color="#000000", ls="--", lw=1.2, label=f"y*={y_star:.2f}"
+    )
+    rows = [
+        f"{k.split()[0]}: CRPS={v['crps']:.2f}, "
+        f"NLL={v['nll']:.2f}, CDE={v['cde_loss']:.2f}"
+        for k, v in score_df.iterrows()
+    ]
+    ax0.text(
+        0.03, 0.96, "Mean=0 (equal RMSE)\n" + "\n".join(rows),
+        transform=ax0.transAxes, va="top", fontsize=7.5,
+        bbox={"boxstyle": "round,pad=0.3", "fc": "white", "alpha": 0.9},
+    )
+    ax0.set(
+        xlabel="y", ylabel="Density", ylim=(0.0, 1.18),
+        title="Same mean, different scores",
+    )
+    ax0.legend(loc="upper right", fontsize=7.5, frameon=False)
+
+    ax1.axhline(1.0, color="0.4", ls="--", lw=1.0, label="Uniform(0, 1)")
+    ax1.set(
+        xlabel="PIT u = F(y)", ylabel="Empirical density", ylim=(0.0, 6.8),
+        title="PIT calibration shapes",
+    )
+    ax1.legend(loc="upper center", fontsize=7.5, frameon=False)
+    plt.show()
+
 # %% [markdown]
 # ---
 # ## 1. How In-Context Tabular Inference Works (The Chirp Puzzle)
 #
-# Let's start with a puzzle where predicting a single average misses the physics:
-# a noisy 1-D wave whose amplitude and oscillation frequency both increase across
-# $x \in [0, 10]$,
+# Let's start with a puzzle where predicting a single average misses the
+# physics: a noisy 1-D wave whose amplitude and oscillation frequency both grow
+# across $x \in [0, 10]$,
 #
 # $$
 # y(x) = (1 + 0.2x)\sin\bigl(2\pi(0.2x + 0.015x^2)\bigr) + \varepsilon,
 # \qquad \varepsilon \sim \mathcal{N}(0, \sigma^2),\; \sigma = 0.2.
 # $$
 #
-# We punch three gaps out along $x$ and hold those gap locations aside for
-# testing, keeping $\sigma = 0.2$ observation noise on `y_train` while saving
-# the noise-free underlying curve in `y_test`.
-#
-# Inside an empty gap, the oscillation could sit on a crest or a trough (with
-# growing amplitude as $x$ increases), so an honest probabilistic model shouldn't
-# settle on a single flat number. Next we compare frozen TabPFN against a
-# stationary Gaussian Process (`RBF` kernel plus white noise) and a scikit-learn
-# `HistGradientBoostingRegressor`. The first TabPFN run fetches and caches the
-# checkpoint weights once (`fit` only stores context rows), and
-# `tfm_chirp.provenance_` logs the backend weights, preprocessing transforms,
-# hardware device, and random seed in a JSON-serializable record.
+# We punch three gaps out along $x$ and hold those locations aside, keeping
+# $\sigma = 0.2$ observation noise on `y_train` and the noise-free curve in
+# `y_test`. Inside an empty gap, the oscillation could sit on a crest or a
+# trough, so let's compare frozen TabPFN against a stationary GP and GBT.
 
 # %% Load the chirp dataset and fit TabPFN, GP, and GBT
+# 1. Load 1,000-row chirp with three masked gaps along x.
 X_train, X_test, y_train, y_test = datasets.load_dataset(
     "chirp", split=True, return_X_y=True,
     n_samples=1_000, noise=0.2, n_gaps=3, gap_width=0.14, random_state=SEED,
 )
 print(f"{len(X_train)} context rows | {len(X_test)} held-out rows inside gaps")
 
+# 2. Store context rows in TabPFN (zero training loops; weights load once).
 tfm_chirp = lazy.LazyModel("tabpfn", random_state=SEED)
 t0 = time.perf_counter()
 tfm_chirp.fit(X_train, y_train)
 tfm_fit_s = time.perf_counter() - t0
 
+# 3. Fit stationary RBF GP and tree baselines on the exact same context.
 kernel = (
     gaussian_process.kernels.ConstantKernel(1.0, (1e-2, 1e2))
     * gaussian_process.kernels.RBF(0.5, length_scale_bounds=(1e-2, 5.0))
@@ -921,6 +1024,7 @@ gbt_chirp = ensemble.HistGradientBoostingRegressor(random_state=SEED).fit(
     X_train, y_train
 )
 
+# 4. Inspect cached provenance metadata attached by lazy.
 print(
     f"TabPFN fit (caches context; first run loads weights): {tfm_fit_s:.2f} s"
 )
@@ -934,33 +1038,20 @@ print(
 # %% [markdown]
 # A single call to `model.predict_distribution(X)` runs the GPU once instead of
 # firing separate forward passes for `predict_proba`, `predict`,
-# `predict_interval`, and `predict_pit`, returning a native
-# `lazy.distributions.Distribution` object. From that object you can pull
+# `predict_interval`, and `predict_pit`, returning a `Distribution` object with
 # `.mean()`, `.median()`, `.mode()`, `.pdf()`, `.cdf()`, `.ppf()`,
-# `.interval()`, `.pit()`, `.rvs()`, and `.on_grid(grid)`, where `model.grid_`
-# holds the estimator's default `lazy.Grid`.
-#
-# Look at how differently the three models read those missing gaps in Figure 1A.
-# Across the top density heatmap, bright ridges trace high probability $p(y \mid x)$
-# right along the white training dots, and wherever context drops out inside a
-# gap, TabPFN splits mass between positive and negative peaks instead of shrinking
-# to zero. In the middle panel, TabPFN's median (blue curve) and 68% credible
-# band widen smoothly with the chirp's growing envelope. By contrast, the
-# stationary GP (vermilion dashed) fits a unimodal Gaussian across each gap
-# (bridging these short gaps closely at `0.159` RMSE, while unable to split
-# bimodal phase uncertainty), and GBT (green dotted) freezes into flat steps.
-# The bottom slices make the summary behavior concrete: where data is dense
-# ($x = 7.00$, left), `mean`, `median`, and `mode` nearly agree; inside the
-# middle gap ($x \approx 4.9$, right), the bimodal density leaves `mean` and
-# `median` sitting between peaks while `mode` locks onto the taller lobe.
+# `.interval()`, `.pit()`, `.rvs()`, and `.on_grid(model.grid_)`. Let's sweep
+# across $x \in [0, 10]$ and inspect Figure 1A.
 
 # %% Extract full distributions in one pass and render Fig 1A
+# 1. Query full conditional densities across a 400-point grid on [0, 10].
 x_sweep = pd.DataFrame({"x": np.linspace(0.0, 10.0, 400)})
 t0 = time.perf_counter()
 dist_sweep = tfm_chirp.predict_distribution(x_sweep)
 sweep_s = time.perf_counter() - t0
 print(f"Single predict_distribution sweep (400 rows): {sweep_s:.2f} s")
 
+# 2. Extract baseline curves and render density heatmap + summary slices.
 gp_mean, gp_std = gp_chirp.predict(x_sweep, return_std=True)
 gbt_pred = gbt_chirp.predict(x_sweep)
 plot_chirp_overview(
@@ -969,114 +1060,154 @@ plot_chirp_overview(
 )
 
 # %% [markdown]
+# In Figure 1A, bright ridges along the top heatmap trace the training dots, and
+# inside any gap TabPFN splits mass across positive and negative peaks. Across
+# the middle band, TabPFN's 68% interval widens with the chirp envelope, while
+# the stationary GP fits a unimodal Gaussian across each short gap (`0.159`
+# RMSE here without phase splitting) and GBT freezes into flat steps. Near dense
+# data ($x = 7.00$), `mean`, `median`, and `mode` agree, while inside the
+# middle gap ($x \approx 4.9$), `mode` locks onto one peak and leaves `mean`
+# and `median` between modes.
+#
+# %% [markdown]
 # ### Why a Frozen Transformer Produces Bayesian Densities
 #
-# How can a network whose weights never change output a bimodal distribution
-# inside an empty gap? Offline pretraining sets that prior. Prior-Data Fitted
-# Networks (PFNs) see millions of synthetic tables sampled from random
-# structural causal models (SCMs) with held-out target entries masked out. Inside the transformer, alternating self-attention first mixes
-# features within each row, then attends across context rows while masking test
-# queries from each other. When you pass training pairs
-# $\mathcal{D}_{\text{ctx}} = \{(x_i, y_i)\}_{i=1}^{N_{\text{ctx}}}$ with
-# $x_i \in \mathbb{R}^d$ and $y_i \in \mathbb{R}$, a single forward pass at a
-# query $(x^*, y^*) \in \mathbb{R}^d \times \mathbb{R}$ approximates the
-# Bayesian posterior predictive distribution (`PPD`):
+# How can a network whose weights never change output a bimodal density inside a
+# gap? Offline pretraining on millions of synthetic causal tables teaches the
+# transformer's attention layers to approximate the Bayesian posterior
+# predictive distribution (PPD) in one forward pass:
 #
-# $$p(y^* \mid x^*, \mathcal{D}_{\text{ctx}}) = \int_{\Phi} p(y^* \mid x^*, \phi)\, p(\phi \mid \mathcal{D}_{\text{ctx}})\, \mathrm{d}\phi.$$
+# $$
+# p(y^* \mid x^*, \mathcal{D}_{\text{ctx}})
+# = \int_{\Phi} p(y^* \mid x^*, \phi)\, p(\phi \mid \mathcal{D}_{\text{ctx}})\, \mathrm{d}\phi.
+# $$
 #
-# Here $\phi \in \Phi$ represents latent data-generating parameters,
-# $p(\phi \mid \mathcal{D}_{\text{ctx}})$ concentrates onto mechanisms consistent
-# with the context, and $p(y^* \mid x^*, \phi)$ scores the query under each
-# surviving mechanism. Near dense training data, posterior weight narrows to one
-# curve; inside a gap where opposite phases still match the edge points, the
-# integral keeps both modes alive.
+# Here $p(\phi \mid \mathcal{D}_{\text{ctx}})$ down-weights mechanisms that fail
+# on context $\mathcal{D}_{\text{ctx}}$, while $p(y^* \mid x^*, \phi)$ scores
+# surviving curves at query $x^*$. In `lazy`, `fit` caches encoded context keys
+# and values (`kv_cache=True`), and `predict_distribution` evaluates probability
+# buckets (`tabpfn`, `limix`), quantile knots (`tabicl`, `kumo`, `causilo`,
+# `seldon`), or hierarchical bins (`tabfm`).
 #
-# That work divides straight between fitting and predicting:
-#
-# - **Zero gradient updates during `fit(X_train, y_train)`:** `fit` builds feature
-#   preprocessing on the context and caches the encoded context keys and values
-#   (`LazyModel(..., kv_cache=True)` by default).
-# - **Single-pass densities during `predict_distribution(X_test)`:** Softmax
-#   bar-distribution heads (`"tabpfn"`, `"limix"`) output probability mass over
-#   fixed buckets (`5,000` buckets for TabPFN v3.5), quantile heads (`"tabicl"`,
-#   `"kumo"`, `"causilo"`, `"seldon"`) predict `999` conditional quantile knots,
-#   and `"tabfm"` uses a two-level hierarchical binned classifier over
-#   data-dependent equal-mass quantile bins averaged across shifted dithers.
-#
-# #### Technical Note: Why Cross-Entropy Pretraining Recovers the PPD
-#
-# Training a transformer $q_\theta(y^* \mid x^*, \mathcal{D}_{\text{ctx}})$ with
-# weights $\theta$ to minimize expected negative log-likelihood over a synthetic
-# prior $p(\mathcal{D})$ solves
-#
-# $$\mathcal{L}(\theta) = \mathbb{E}_{(\mathcal{D}_{\text{ctx}}, x^*, y^*) \sim p(\mathcal{D})} \Bigl[-\log q_\theta(y^* \mid x^*, \mathcal{D}_{\text{ctx}})\Bigr].$$
-#
-# Because cross-entropy is a strictly proper scoring rule, this objective hits its
-# unique minimum at $q_\theta(y^* \mid x^*, \mathcal{D}_{\text{ctx}}) = p(y^* \mid x^*, \mathcal{D}_{\text{ctx}})$
-# everywhere the training prior has support (Müller et al. 2022; Hollmann et
-# al. 2025).
-#
+# Let's build a 1-D toy picture of that integral: when several candidate waves
+# match the edges of a gap, averaging them produces a bimodal slice at the
+# center (Figure 1B) vs. collapsing near data edge points.
+
+# %% Illustrate Bayesian PPD marginalization across a gap (Fig 1B)
+# 1. Sample candidate waves around a gap on [3.6, 6.2] matching edge points.
+x_gap_demo = np.linspace(3.6, 6.2, 220)
+phases = np.array([0.0, 0.2, 2.9, 3.1, -0.15, 3.25])  # Opposite-phase waves.
+curves_demo = np.array([
+    1.8 * np.sin(2.0 * np.pi * 0.42 * x_gap_demo + phi) for phi in phases
+])
+x_edges = np.array([3.65, 3.85, 5.95, 6.15])
+y_edges = 1.8 * np.sin(2.0 * np.pi * 0.42 * x_edges)
+
+# 2. Marginalize Gaussian likelihoods into PPD slices at edge vs. midpoint.
+y_demo = np.linspace(-3.0, 3.0, 300)
+gap_mid_x = 4.90
+mid_idx = int(np.argmin(np.abs(x_gap_demo - gap_mid_x)))
+edge_idx = 5
+pdf_edge_demo = np.mean(
+    [gaussian_pdf(y_demo, c[edge_idx], 0.25) for c in curves_demo], axis=0
+)
+pdf_gap_demo = np.mean(
+    [gaussian_pdf(y_demo, c[mid_idx], 0.25) for c in curves_demo], axis=0
+)
+
+# 3. Plot candidate trajectories alongside bimodal vs. unimodal PPD slices.
+plot_ppd_gap_intuition(
+    x_gap_demo, curves_demo, y_demo,
+    pdf_edge_demo, pdf_gap_demo, x_edges, y_edges, gap_mid_x,
+)
+
+# %% [markdown]
 # ### Proper Scoring Rules and Calibration Diagnostics
 #
-# Point metrics like RMSE are blind to uncertainty. A tight, wrong Gaussian and
-# an honest bimodal posterior get identical RMSE if both happen to share the
-# same mean. To judge full densities $\hat{p}_i(y)$ and CDFs $\hat{F}_i(y)$
-# across $n$ test rows ($i = 1, \dots, n$), `lazy` reports proper scoring rules
-# alongside empirical calibration checks:
+# Cross-entropy pretraining recovers that Bayesian PPD because log-loss is
+# strictly proper (Müller et al. 2022; Hollmann et al. 2025). Since RMSE misses
+# spread and shape, `lazy` scores full densities $\hat{p}_i(y)$ and CDFs
+# $\hat{F}_i(y)$ alongside empirical calibration:
 #
-# 1. **Conditional Density Estimation (`cde_loss`):**
+# - **`cde_loss`:** Estimates integrated $L^2$ error via
+#   $\mathbb{E}[\mathrm{CDE}_i] = \int (\hat{p}_i(y) - p_i(y))^2\,\mathrm{d}y - \int p_i(y)^2\,\mathrm{d}y$,
+#   so well-calibrated models turn negative (lower is better, units
+#   $[\text{target}]^{-1}$; `model.score()` negates it).
+# - **`crps`:** Computes $\frac{1}{n}\sum_i \int (\hat{F}_i(y) - \mathbf{1}\{y \ge y_i\})^2\,\mathrm{d}y$
+#   in target units, reducing to MAE for point forecasts.
+# - **`nll`:** Evaluates $-\frac{1}{n}\sum_i \ln \max(\hat{p}_i(y_i), 10^{-12})$
+#   in nats, heavily penalizing overconfident misses.
+# - **Calibration (`pit_ks`, `cov_68`, `cov_95`):** PIT values
+#   $u_i = \hat{F}_i(y_i)$ follow $\mathrm{Uniform}(0, 1)$ when calibrated, while
+#   U-shapes at 0 and 1 flag overconfidence and central concentration flags
+#   underconfidence.
 #
-# $$
-# \mathrm{CDE} = \frac{1}{n}\sum_{i=1}^n \left[\int_{\mathbb{R}} \hat{p}_i(y)^2\,\mathrm{d}y - 2\hat{p}_i(y_i)\right].
-# $$
-#
-#    Completing the square per query gives
-#    $\mathbb{E}[\mathrm{CDE}_i] = \int (\hat{p}_i(y) - p_i(y))^2\,\mathrm{d}y - \int p_i(y)^2\,\mathrm{d}y$,
-#    meaning `cde_loss` estimates integrated $L^2$ density error up to a
-#    data-only offset $-\int p_i(y)^2\,\mathrm{d}y$. That's why well-fit models
-#    show negative values (lower is better, in units $[\text{target}]^{-1}$),
-#    while `model.score(X, y)` returns $-\mathrm{CDE}$ so higher matches
-#    scikit-learn optimizers.
-# 2. **Continuous Ranked Probability Score (`crps`):**
-#
-# $$
-# \mathrm{CRPS} = \frac{1}{n}\sum_{i=1}^n \int_{\mathbb{R}} \bigl(\hat{F}_i(y) - \mathbf{1}\{y \ge y_i\}\bigr)^2\,\mathrm{d}y,
-# $$
-#
-#    where $\mathbf{1}\{y \ge y_i\}$ is the step indicator at $y_i$. Reported in
-#    the target's own units, CRPS reduces directly to MAE $|\hat{y}_i - y_i|$
-#    whenever a prediction shrinks to a point $\hat{y}_i$.
-# 3. **Negative Log-Likelihood (`nll`):**
-#
-# $$
-# \mathrm{NLL} = -\frac{1}{n}\sum_{i=1}^n \ln \max\bigl(\hat{p}_i(y_i),\, 10^{-12}\bigr),
-# $$
-#
-#    measured in nats, which penalizes overconfident misses sharply.
-# 4. **Calibration (`pit_ks`, `cov_68`, `cov_95`):** Evaluating
-#    $u_i = \hat{F}_i(y_i) \in [0, 1]$ gives $\mathrm{Uniform}(0, 1)$ values if
-#    the predicted distributions match reality. A U-shaped PIT histogram warns of
-#    overconfident intervals, a central dome points to underconfident intervals,
-#    and a monotonic tilt signals bias. `pit_ks` measures the Kolmogorov-Smirnov
-#    distance to $\mathrm{Uniform}(0, 1)$ (lower is better), while `cov_68` and
-#    `cov_95` count the test fraction falling inside central 68% and 95%
-#    intervals.
-#
+# Run this quick simulation to see three identical-mean densities tie on RMSE
+# while separating cleanly across `lazy.metrics` and PIT histograms (Figure 1C).
+
+# %% Compare CDE, CRPS, NLL, and PIT on identical-mean toy densities (Fig 1C)
+# 1. Build a uniform lazy.Grid and draw 2,000 bimodal truth targets (mean=0).
+demo_rng = np.random.default_rng(SEED)
+y_demo_grid = np.linspace(-5.0, 5.0, 401)
+demo_grid = lazy.Grid.from_edges(
+    np.linspace(-5.0125, 5.0125, 402), normalization="histogram"
+)
+y_draws = np.where(
+    demo_rng.random(2_000) < 0.5,
+    demo_rng.normal(-1.4, 0.45, size=2_000),
+    demo_rng.normal(1.4, 0.45, size=2_000),
+)
+
+# 2. Define calibrated, overconfident, and underconfident densities (mean=0).
+p_cal = 0.5 * gaussian_pdf(y_demo_grid, -1.4, 0.45) + (
+    0.5 * gaussian_pdf(y_demo_grid, 1.4, 0.45)
+)
+p_cal = p_cal / np.sum(p_cal * demo_grid.widths)
+p_over = gaussian_pdf(y_demo_grid, 0.0, 0.45)
+p_under = gaussian_pdf(y_demo_grid, 0.0, 2.40)
+
+# 3. Score every density with lazy.metrics and plot PIT histograms.
+demo_scores, demo_panel = {}, {}
+for name, pdf_1d in [
+    ("Calibrated (bimodal)", p_cal),
+    ("Overconfident (narrow)", p_over),
+    ("Underconfident (wide)", p_under),
+]:
+    cdf_1d = np.cumsum(pdf_1d * demo_grid.widths)
+    cdf_1d = np.clip(cdf_1d / cdf_1d[-1], 0.0, 1.0)
+    pdfs_rep = np.broadcast_to(pdf_1d, (len(y_draws), len(y_demo_grid)))
+    ev = metrics.summarize(
+        y_draws, demo_grid, pdfs_rep, point="mean", label=name
+    )
+    demo_scores[name] = {
+        "crps": float(ev["crps"].iloc[0]),
+        "nll": float(ev["nll"].iloc[0]),
+        "cde_loss": float(ev["cde_loss"].iloc[0]),
+    }
+    demo_panel[name] = (pdf_1d, np.interp(y_draws, y_demo_grid, cdf_1d))
+
+demo_df = pd.DataFrame(demo_scores).T
+show_table(demo_df, decimals=3)
+y_star_demo = float(y_draws[int(np.argmax(y_draws > 1.2))])
+plot_scoring_and_pit_demo(y_demo_grid, demo_panel, y_star_demo, demo_df)
+
+# %% [markdown]
 # > **Side note on chirp coverage:** The `chirp` loader adds $\sigma = 0.2$
 # > observation noise to `y_train` while keeping `y_test` on the noise-free
 # > latent curve $f(x)$. Because TabPFN's predictive intervals include that
-# > $\sigma = 0.2$ observation scatter, checking them against noiseless `y_test`
-# > inflates empirical coverage (pushing `cov_95` to `1.00`). Next we print
-# > latent-curve RMSE directly above Table 1, while Table 1 scores both a
-# > noisy **in-domain** holdout and noisy gap observations (`y_test_obs`) on the
-# > same footing: the in-domain holdout tracks nominal coverage (`0.67` and
-# > `0.97`), while the three gap regions stay slightly conservative (`0.75` and
-# > `0.99`) under a broad synthetic prior.
+# > $\sigma = 0.2$ scatter, checking them against noiseless `y_test` inflates
+# > `cov_95` toward `1.00`. Next we print latent-curve RMSE directly above
+# > Table 1, while Table 1 scores both a noisy **in-domain** holdout and noisy
+# > gap observations (`y_test_obs`): the in-domain holdout tracks nominal
+# > coverage (`0.67` and `0.97`), while the three gap regions stay slightly
+# > conservative (`0.75` and `0.99`) under a broad synthetic prior.
 
 # %% Score in-domain vs noisy gap predictions and check coverage (Table 1)
+# 1. Add matched observation noise (sigma=0.2) to gap targets for fair coverage.
 chirp_rng = np.random.default_rng(SEED + 1)
 y_test_obs = y_test + chirp_rng.normal(0.0, 0.2, size=len(y_test))
 
+# 2. Score gap predictions once using median point summary for bimodal PDFs.
 t0 = time.perf_counter()
 dist_gap = tfm_chirp.predict_distribution(X_test)
 gap_s = time.perf_counter() - t0
@@ -1085,6 +1216,8 @@ gap_row, gap_pit = score_distribution(
     f"TabPFN-{tfm_chirp.provenance_['version']} (3 gaps, noisy y)",
     gap_s, "median",
 )
+
+# 3. Compare against a noisy random in-domain split and latent-curve RMSE.
 id_row = score_chirp_indomain(SEED)
 print(
     f"Latent-curve RMSE inside gaps -> TabPFN median: "
@@ -1095,27 +1228,28 @@ print(
 show_table(pd.DataFrame([id_row, gap_row]).set_index("model"), decimals=4)
 
 # %% [markdown]
-# Table 1 uses `point="median"` because skewed and bimodal gap densities make the
-# median a steadier summary than the mean (later on log house prices we switch to
-# `"mean"` to compare directly against standard RMSE leaderboards).
+# Table 1 uses `point="median"` because bimodal gap densities make the median
+# steadier than the mean (on log house prices we switch to `"mean"` to compare
+# directly against standard RMSE leaderboards).
 #
 # ### Where In-Context Inference Stops: Extrapolation Beyond Context Support
 #
-# In-context attention interpolates across patterns represented in
-# $\mathcal{D}_{\text{ctx}}$. Push a query beyond the training domain ($x < 0$ or
-# $x > 10$ here) and a frozen TFM won't extrapolate an analytic oscillation; it
-# settles back toward a flat baseline, and its interval width freezes into a
-# constant band instead of growing as queries move farther from the data. You
-# can see that flat ceiling in Figure 1B, where the cyan median levels off in
-# the gray regions past $x = 0$ and $x = 10$ while the white dashed 95% bounds
-# freeze horizontally.
+# In-context attention interpolates across patterns seen in $\mathcal{D}_{\text{ctx}}$.
+# Push a query beyond the training domain ($x < 0$ or $x > 10$) and a frozen TFM
+# settles back toward a flat baseline, while its 95% interval bounds freeze
+# horizontally (Figure 1D) instead of expanding with distance from the data.
 
-# %% Probe extrapolation beyond context range [0, 10] (Fig 1B)
+# %% Probe extrapolation beyond context range [0, 10] (Fig 1D)
+# 1. Query outside training range [0, 10] out to [-2.5, 12.5].
 x_extrap = pd.DataFrame({"x": np.linspace(-2.5, 12.5, 500)})
 dist_extrap = tfm_chirp.predict_distribution(x_extrap)
+
+# 2. Extract density slices, median point prediction, and 95% credible bounds.
 pdfs_extrap = dist_extrap.on_grid(tfm_chirp.grid_)
 med_extrap = metrics.grid_point_estimate(tfm_chirp.grid_, pdfs_extrap, "median")
 lo95_e, hi95_e = dist_extrap.interval(0.95).T
+
+# 3. Plot ceiling plateau and constant interval freeze past context edges.
 plot_chirp_extrapolation(
     x_extrap["x"], tfm_chirp.grid_.centers,
     pdfs_extrap, med_extrap, lo95_e, hi95_e,
@@ -1125,24 +1259,26 @@ plot_chirp_extrapolation(
 # %% [markdown]
 # **Explore 1 (5 min): Chirp Noise, Gaps, and Distractor Columns**
 #
-# Before running the next cell, guess how badly eight pure Gaussian noise columns
-# (`EX_N_DISTRACTORS = 8`) will hurt `cde_loss` and `cov_68` when tacked onto our
-# 1-D chirp at `EX_NOISE = 0.05` and `EX_N_GAPS = 2`. Test your intuition by
-# toggling `EX_*` settings, scoring against matching noisy test observations
-# (`y_te_ex_obs`), and checking how far the vermilion dashed noisy gap density
-# drifts from the solid blue clean `d=1` fit in Figure 1C.
+# Guess how badly eight pure Gaussian noise columns (`EX_N_DISTRACTORS = 8`)
+# hurt `cde_loss` and `cov_68` on a 1-D chirp before running the cell. Toggle
+# `EX_*` settings, score against noisy test observations (`y_te_ex_obs`), and
+# watch how far the vermilion dashed noisy fit drifts from the blue clean
+# `d=1` density in Figure 1E.
 
-# %% Explore 1: chirp noise, gaps, and irrelevant columns
+# %% Explore 1: chirp noise, gaps, and irrelevant columns (Fig 1E)
 EX_NOISE = 0.05
 EX_N_GAPS = 2
 EX_N_DISTRACTORS = 8  # Appends pure Gaussian noise columns beside x.
 
+# 1. Generate clean chirp split and matching noisy test observations.
 ex_rng = np.random.default_rng(SEED)
 x_tr_ex, x_te_ex, y_tr_ex, y_te_ex = datasets.load_dataset(
     "chirp", split=True, return_X_y=True, n_samples=1_000,
     noise=EX_NOISE, n_gaps=EX_N_GAPS, gap_width=0.14, random_state=SEED,
 )
 y_te_ex_obs = y_te_ex + ex_rng.normal(0.0, EX_NOISE, size=len(y_te_ex))
+
+# 2. Compare clean d=1 fit against distractor-padded context on identical grid.
 ex_rows = []
 ex_pdfs = {}
 ex_grid = None
@@ -1164,6 +1300,7 @@ for n_noise in (0, EX_N_DISTRACTORS):
     ex_rows.append(row_ex)
     ex_pdfs[n_noise] = dist_ex.on_grid(ex_grid)
 
+# 3. Tabulate scores and inspect density slice at middle gap.
 ex_df = pd.DataFrame(ex_rows).set_index("model")
 show_table(ex_df, decimals=4)
 gap_mid_idx = len(y_te_ex) // (2 * max(EX_N_GAPS, 1))
@@ -1186,10 +1323,12 @@ plot_distractor_impact(
 # packages. First let's browse the catalog without downloading the tables.
 
 # %% Inspect available suites and TabArena tasks
+# 1. Count pinned benchmarks by OpenML suite prefix without downloading data.
 catalog = datasets.list_datasets()
 print("Datasets per suite prefix:")
 print(catalog.groupby(catalog.index.str.split("_").str[0]).size())
 
+# 2. Display metadata for the 13 TabArena tasks.
 tabarena_tasks = catalog[catalog.index.str.startswith("tabarena_")][
     ["n_rows", "n_features", "target", "license"]
 ]
@@ -1198,15 +1337,14 @@ show_table(tabarena_tasks, decimals=0)
 # %% [markdown]
 # #### One Split, Five Models (`tabarena_houses`)
 #
-# Every backend in `lazy` uses the same scikit-learn conventions and defaults, so
-# switching between `tabpfn` (5,000 histogram buckets, strong GPU accuracy,
-# non-commercial weights) and `tabicl` (999 quantiles, BSD license, fast on
-# CPUs and large tables) or blending them inside `LazyEnsembleModel` takes only
-# a couple lines.
+# Every backend in `lazy` shares the same scikit-learn interface, so swapping
+# `tabpfn` (5,000 histogram buckets, strong GPU accuracy, non-commercial
+# weights) for `tabicl` (999 quantiles, BSD license, fast on CPU) or pooling them
+# together takes only a couple lines.
 #
 # On fold 0 of `tabarena_houses` (13,760 training rows, 6,880 test rows,
 # predicting natural-log median house value `LnMedianHouseValue` in log US
-# dollars), we build a **weighted geometric pool**:
+# dollars), we combine them with a **weighted geometric pool**:
 #
 # $$
 # p_{\text{pool}}(y \mid x) \propto \prod_{k=1}^K \bigl(p_k(y \mid x) + \epsilon\bigr)^{w_k},
@@ -1214,20 +1352,14 @@ show_table(tabarena_tasks, decimals=0)
 #
 # where `LazyEnsembleModel` normalizes `weights=[4, 1]` to $(0.8, 0.2)$ and
 # adds a small floor $\epsilon$ (`1e-10` times uniform grid density) to avoid
-# log-zero collapse. On this fold, `TabPFN` beats `TabICL` by roughly 8% in
-# RMSE and 11% in CRPS. Giving `TabPFN` four parts to one part `TabICL`
-# (`n_estimators=8`) cuts `cde_loss` substantially (`-5.2330` vs. `-4.8583`)
-# while keeping `RMSE` (`0.1820` vs. `0.1808`), `CRPS` (`0.0801` vs. `0.0797`),
-# and `NLL` (`-0.7869` vs. `-0.7900`) within ~0.003 of `TabPFN` alone at roughly
-# 2.7x prediction time (`Table 2`, `Figure 2A`). Fitting `pool_h` once lets us
-# unpack `pool_h.named_estimators_` directly, though scoring `pool_h` still
-# evaluates both members on the shared `pool_h.grid_` alongside
-# `HistGradientBoostingRegressor` and standardized `Ridge`.
+# log-zero collapse.
 
 # %% Load tabarena_houses and fit the weighted TabPFN + TabICL geometric pool
+# 1. Load pinned fold 0 of tabarena_houses.
 train_h, test_h = datasets.load_dataset("tabarena_houses", split=True, fold=0)
 print(f"{train_h.description} | {len(train_h):,} train, {len(test_h):,} test")
 
+# 2. Fit weighted 4:1 geometric pool (TabPFN + TabICL), caching both contexts.
 pool_h = lazy.LazyEnsembleModel(
     [
         lazy.LazyModel("tabpfn", n_estimators=4, random_state=SEED),
@@ -1242,10 +1374,21 @@ pool_h.fit(train_h.X, train_h.y)
 pool_fit_s = time.perf_counter() - t0
 print(f"Ensemble fit (caches both TFM contexts): {pool_fit_s:.2f} s")
 
+# 3. Extract fitted member estimators without extra training passes.
 tabpfn_h = pool_h.named_estimators_["tabpfn"]
 tabicl_h = pool_h.named_estimators_["tabicl"]
 
+# %% [markdown]
+# Unpacking `pool_h.named_estimators_` lets us evaluate both individual TFMs
+# and the 4:1 geometric pool on the shared `pool_h.grid_` alongside
+# `HistGradientBoostingRegressor` and standardized `Ridge` (`Table 2`,
+# `Figure 2A`). Notice on this fold that giving `TabPFN` 4:1 weight cuts
+# `cde_loss` (`-5.2330` vs. `-4.8583` for TabPFN alone) while keeping `RMSE` (`0.1820`
+# vs. `0.1808`), `CRPS` (`0.0801` vs. `0.0797`), and `NLL` (`-0.7869` vs.
+# `-0.7900`) close to TabPFN alone at roughly 2.7x prediction time.
+
 # %% Score all five models on the shared pool grid (Table 2, Fig 2A)
+# 1. Score TabPFN, TabICL, and the geometric pool on pool_h.grid_.
 models_h = [
     (f"TabPFN ({tabpfn_h.provenance_['version']})", tabpfn_h),
     (f"TabICL ({tabicl_h.provenance_['version']})", tabicl_h),
@@ -1261,6 +1404,7 @@ for label, clf in models_h:
     rows_h.append(row_h)
     pit_h[label] = pit_vals
 
+# 2. Add scikit-learn GBT and Ridge point baselines on identical splits.
 for label, base_clf in [
     ("GBT", ensemble.HistGradientBoostingRegressor(random_state=SEED)),
     ("Ridge", pipeline.make_pipeline(
@@ -1271,6 +1415,7 @@ for label, base_clf in [
         label, base_clf, train_h.X, train_h.y, test_h.X, test_h.y
     ))
 
+# 3. Display Table 2 and Figure 2A comparison bars.
 df_h = pd.DataFrame(rows_h).set_index("model")
 show_table(df_h, decimals=4)
 plot_houses_benchmark(df_h)
@@ -1290,43 +1435,34 @@ plot_houses_benchmark(df_h)
 # > if you want to preserve broader tail uncertainty.
 
 # %% Render calibration trio for TabPFN, TabICL, and their geometric pool (Fig 2B)
+# Plot PIT histogram, Q-Q diagonal, and coverage curve from cached pit_h arrays.
 plot_calibration_trio(pit_h)
 
 # %% [markdown]
 # ### 2B. Skewed Targets, Grid Pitfalls, and Exact Log Transforms *(Optional Skip A)*
 #
 # Real measurements and economic costs often span orders of magnitude or split
-# into distinct clusters. On `tabarena_healthcare_insurance_expenses` (892
-# training rows, 446 test rows, predicting medical `charges` in USD), smoking
-# status breaks costs into sharp, heavy-tailed modes.
+# into sharp clusters. On `tabarena_healthcare_insurance_expenses` (892 training
+# rows, 446 test rows, medical `charges` in USD), smoking status separates
+# costs into distant heavy-tailed modes.
 #
-# When working with positive skewed targets ($y > 0$), watch out for custom
-# grids. First, `predict_proba(X, y_grid)` truncates any density mass falling
-# outside `y_grid` and renormalizes whatever stays inside, so choosing bounds too
-# narrow makes predictions look falsely confident (`lazy`'s default `Grid` reaches
-# far into the tails to avoid this). Second, `LazyModel` omits a silent
-# `y_transform` flag so log transformations never alter density units behind your
-# back. When you fit in log space $w = \ln y$ onto histogram bin edges
-# $e_j^{\log} = \ln e_j^y$ with log widths $\Delta w_j = e_j^{\log} - e_{j-1}^{\log}$
-# and linear widths $\Delta y_j = e_j^y - e_{j-1}^y$, each bin's probability mass
-# $m_j = p_W(w_j)\,\Delta w_j$ is conserved across monotonic rescaling, so dividing
-# by $\Delta y_j$ maps predictions back to $\mathrm{USD}^{-1}$ densities with exact
-# normalization ($\sum_j p_Y(y_j)\,\Delta y_j = 1$).
-#
-# #### Technical Note: Change of Variables vs. Exact Bin-Mass Conservation
-#
-# Continuous calculus gives $p_Y(y \mid x) = p_W(\ln y \mid x) / y$. Evaluating
-# $1/y$ only at bin centers introduces quadrature drift across wide log-spaced
-# bins, whereas matched histogram grids (`normalization="histogram"`) enforce
-# $p_Y(y_j) = p_W(w_j)\,\Delta w_j / \Delta y_j$ and conserve total mass on any
-# bin spacing.
-#
-# Next we compare linear and log-space TabPFN fits on the same log-spaced
-# histogram grid (`Table 3`), then plot `Linear fit` (blue solid) beside
-# `Log fit (rebinned)` (vermilion dashed) across six test policies using
-# `point="median"` (`Figure 2C`).
+# Watch two traps on positive skewed targets ($y > 0$). First,
+# `predict_proba(X, y_grid)` truncates density falling outside `y_grid` and
+# renormalizes what remains, so tight bounds look falsely confident. Second,
+# `LazyModel` omits a silent `y_transform` flag so log transforms never alter
+# units implicitly: fitting $w = \ln y$ onto log edges $e_j^{\log} = \ln e_j^y$
+# with widths $\Delta w_j$ lets you recover exact $\mathrm{USD}^{-1}$ densities
+# via bin-mass conservation ($p_Y(y_j) = p_W(w_j)\,\Delta w_j / \Delta y_j$).
+
+# %% [markdown]
+# > **Technical note on change of variables:** Continuous calculus gives
+# > $p_Y(y \mid x) = p_W(\ln y \mid x) / y$. Evaluating $1/y$ only at bin centers
+# > introduces quadrature drift across wide log-spaced bins, whereas matched
+# > histogram grids (`normalization="histogram"`) conserve total mass exactly on
+# > any bin spacing (`Table 3`, `Figure 2C`).
 
 # %% Compare linear vs exact log-space grid on bimodal insurance charges (Table 3, Fig 2C)
+# 1. Load insurance charges and fit models on raw y vs. log(y).
 ins_train, ins_test = datasets.load_dataset(
     "tabarena_healthcare_insurance_expenses", split=True, fold=0
 )
@@ -1337,17 +1473,20 @@ ins_log = lazy.LazyModel("tabpfn", random_state=SEED).fit(
     ins_train.X, np.log(ins_train.y)
 )
 
+# 2. Construct matched log-spaced linear and log histogram grids.
 y_lo_ins = float(min(ins_train.y.min(), ins_test.y.min())) * 0.7
 y_hi_ins = float(max(ins_train.y.max(), ins_test.y.max())) * 1.25
 edges_y = np.geomspace(y_lo_ins, y_hi_ins, 201)
 grid_ins_y = lazy.Grid.from_edges(edges_y, normalization="histogram")
 grid_ins_log = lazy.Grid.from_edges(np.log(edges_y), normalization="histogram")
 
+# 3. Convert log-space densities to USD^-1 via bin-width ratios.
 pdfs_ins_lin = ins_linear.predict_proba(ins_test.X, y_grid=grid_ins_y)
 pdfs_ins_from_log = (
     ins_log.predict_proba(ins_test.X, y_grid=grid_ins_log) * grid_ins_log.widths
 ) / grid_ins_y.widths
 
+# 4. Compare scores (Table 3) and inspect six policy densities (Fig 2C).
 ins_comp = pd.concat([
     metrics.summarize(
         ins_test.y, grid_ins_y, pdfs_ins_lin, point="median", label="Linear fit"
@@ -1380,6 +1519,7 @@ EX_BACKEND = "tabpfn"  # Try "tabicl".
 EX_N_ESTIMATORS = 4
 EX_N_SPLITS = 3
 
+# 1. Loop across pinned OpenML folds and evaluate both TFM and GBT.
 split_rows = []
 for fold_idx in range(EX_N_SPLITS):
     tr_f, te_f = datasets.load_dataset(EX_TASK, split=True, fold=fold_idx)
@@ -1399,6 +1539,7 @@ for fold_idx in range(EX_N_SPLITS):
         "tfm_crps": row_f["crps"], "tfm_cov68": row_f["cov_68"],
     })
 
+# 2. Aggregate fold mean/std and plot per-fold comparison (Fig 2D).
 split_df = pd.DataFrame(split_rows)
 show_table(split_df.set_index("fold").agg(["mean", "std"]), 4)
 plot_fold_comparison(split_df, EX_TASK, EX_BACKEND)
@@ -1417,11 +1558,13 @@ plot_fold_comparison(split_df, EX_TASK, EX_BACKEND)
 # alongside `HistGradientBoostingRegressor` (`Figure 3A`).
 
 # %% Measure learning curve across context sizes from 50 to 5,000 rows (Fig 3A)
+# 1. Shuffle training rows once for nested i.i.d. subsets and fix 2k queries.
 shuf_idx = rng.permutation(len(train_h))
 x_h_shuf = train_h.X.iloc[shuf_idx].reset_index(drop=True)
 y_h_shuf = train_h.y[shuf_idx]
 X_h_lc, y_h_lc = test_h.X.iloc[:2_000], test_h.y[:2_000]
 
+# 2. Sweep context size from 50 to 5,000 rows beside GBT.
 lc_rows = []
 for n_ctx in (50, 150, 500, 1_500, 5_000):
     x_sub, y_sub = x_h_shuf.iloc[:n_ctx], y_h_shuf[:n_ctx]
@@ -1440,6 +1583,7 @@ for n_ctx in (50, 150, 500, 1_500, 5_000):
         "gbt_rmse": rmse(gbt_sub.predict(X_h_lc), y_h_lc),
     })
 
+# 3. Tabulate scores and plot learning curves (Fig 3A).
 lc_table = pd.DataFrame(lc_rows)
 show_table(lc_table.set_index("n_context"), decimals=4)
 plot_learning_curve(lc_table, "LnMedianHouseValue")
@@ -1461,6 +1605,7 @@ plot_learning_curve(lc_table, "LnMedianHouseValue")
 # retraining (`Table 4`, `Figure 3B`).
 
 # %% Diagnose selection bias and repair it with 150 calibration rows (Table 4, Fig 3B)
+# 1. Partition context and test queries by median training income.
 inc_med = float(np.median(train_h.X["MedianIncome"]))
 high_inc_tr = (train_h.X["MedianIncome"] >= inc_med).to_numpy()
 low_inc_te = (test_h.X["MedianIncome"] < inc_med).to_numpy()
@@ -1470,11 +1615,13 @@ y_bias = train_h.y[high_inc_tr][:2_000]
 x_target = test_h.X[low_inc_te].iloc[:2_000]
 y_target = test_h.y[low_inc_te][:2_000]
 
+# 2. Append 150 held-out lower-income calibration rows directly to context.
 x_cal = train_h.X[~high_inc_tr].iloc[:150]
 y_cal = train_h.y[~high_inc_tr][:150]
 x_repaired = pd.concat([x_bias, x_cal], ignore_index=True)
 y_repaired = np.concatenate([y_bias, y_cal])
 
+# 3. Compare shifted-only vs. in-context repaired densities (Table 4, Fig 3B).
 m_bias = lazy.LazyModel("tabpfn", n_estimators=4, random_state=SEED).fit(
     x_bias, y_bias
 )
@@ -1508,6 +1655,7 @@ plot_shift_repair(
 EX_SHIFT_COL = "MedianIncome"  # Try "Latitude" for north-to-south shift.
 EX_CAL_N = 150  # Try 50, 150, or 400 calibration rows.
 
+# 1. Split populations along EX_SHIFT_COL median.
 col_med = float(np.median(train_h.X[EX_SHIFT_COL]))
 in_mask = (train_h.X[EX_SHIFT_COL] >= col_med).to_numpy()
 out_te = (test_h.X[EX_SHIFT_COL] < col_med).to_numpy()
@@ -1517,6 +1665,7 @@ y_b_ex = train_h.y[in_mask][:2_000]
 x_t_ex = test_h.X[out_te].iloc[:2_000]
 y_t_ex = test_h.y[out_te][:2_000]
 
+# 2. Sweep calibration row counts and measure PIT KS and coverage recovery.
 sweep_rows = []
 pit_ex_by_n = {}
 for cal_count in sorted({0, 25, EX_CAL_N}):
@@ -1534,6 +1683,7 @@ for cal_count in sorted({0, 25, EX_CAL_N}):
     sweep_rows.append(row_ex_rep)
     pit_ex_by_n[cal_count] = pit_ex_vals
 
+# 3. Tabulate sweep and plot calibration repair curves (Fig 3C).
 sweep_df = pd.DataFrame(sweep_rows).set_index("cal_rows")
 show_table(sweep_df, decimals=4)
 plot_calibration_sweep(
@@ -1546,29 +1696,23 @@ plot_calibration_sweep(
 #
 # ### 4A. Feature Permutation, Correlated Groups, and Density Buildup (`tabarena_houses`)
 #
-# Once a TFM outperforms classical trees on a benchmark, the next question is
-# which columns or training rows drove its predictions. Since TFMs carry no
-# fixed regression coefficients or split thresholds, `lazy.interp` measures how
-# the **entire conditional distribution** shifts when you perturb features or
-# swap context rows. Always pass held-out test queries (`X_test`, never
-# `X_train` context rows the model can look up directly), and track the sign
-# convention: loss metrics (`"cde_loss"`, `"crps"`, `"nll"`) return the **drop
-# in loss** (`baseline - modified`, i.e., negative loss shift) so positive
-# scores mean a feature helps, whereas `"mean"` gives signed target shifts where
-# `importance(signed=False)` averages magnitudes so opposing positive and negative
-# movements don't cancel.
-#
-# Fitting a 2,000-row TabPFN context on `tabarena_houses` (`n_estimators=4` for
-# T4 speed), we check single-column and grouped (`location`, `size_density`,
-# `income`, `age`) permutation importance (`Figure 4A`) so redundant coordinates
-# can't hide each other's contribution.
+# Since TFMs carry no regression weights or split thresholds, `lazy.interp`
+# measures how the **entire conditional distribution** shifts under feature
+# perturbations or context swaps. Pass held-out queries (`X_test`, never
+# `X_train` context rows the model can look up directly), and note the sign:
+# loss metrics (`"cde_loss"`, `"crps"`, `"nll"`) report the **drop in loss**
+# (`baseline - modified`, positive means helpful), while `"mean"` gives signed
+# shifts (`importance(signed=False)` prevents cancellation). Next we run
+# permutation and grouped importance (`Figure 4A`) on a 2,000-row TabPFN fit.
 
 # %% Permutation importance and semantic groups on tabarena_houses (Fig 4A)
+# 1. Fit compact 2,000-row context (n_estimators=4) for interactive T4 speed.
 tabpfn_h_fast = lazy.LazyModel("tabpfn", n_estimators=4, random_state=SEED).fit(
     x_h_shuf.iloc[:2_000], y_h_shuf[:2_000]
 )
 X_h_eval, y_h_eval = test_h.X.iloc[:300], test_h.y[:300]
 
+# 2. Score single-column permutation importance across all metrics.
 perm_h = interp.explain(
     tabpfn_h_fast, X_h_eval, y_h_eval,
     metric=["cde_loss", "crps", "nll", "mean"],
@@ -1579,6 +1723,7 @@ show_table(perm_h.importance(), decimals=4)
 perm_plot = perm_h.plot(["crps", "nll"], uncertainty="bootstrap")
 plt.show()
 
+# 3. Group correlated columns so redundant features can't mask each other.
 houses_groups = {
     "income": ["MedianIncome"],
     "location": ["Latitude", "Longitude"],
@@ -1606,6 +1751,7 @@ plt.show()
 # each improves that single query district (`row=0` via `order="row"`).
 
 # %% Sequential density buildup ridgeline for one California district (Fig 4B)
+# Refit clones as groups enter sequentially for row 0 (ranked by row gain).
 buildup_h = interp.buildup(
     tabpfn_h_fast,
     X_h_eval.iloc[:15],
@@ -1628,48 +1774,42 @@ plt.show()
 # Different interpretability methods answer different causal questions, and none
 # is free of edge cases. For feature set $F$ of size $p = |F|$, test query row
 # $x_i \in \mathbb{R}^p$, and baseline vector $b \in \mathbb{R}^p$, here is how
-# all six tools in `lazy.interp` line up:
+# the tools in `lazy.interp` compare:
 #
 # | Method | Question Asked | Needs Context / Smooth Fit | Primary Caveat |
 # |---|---|---|---|
-# | `"permutation"` | How much does performance drop when column $j$ is shuffled across held-out rows? | No context; any model | Shuffling breaks feature correlations and queries off-manifold inputs |
-# | `"loco"` *(default w/ context)* | How much worse is a clone refitted **without** column $j$? | Context required; any model | Under-credits redundant features because correlated columns compensate |
-# | `buildup` | How does one row's density $p(y \mid x_i)$ sharpen as groups enter sequentially? | Context required; any model | Sequential gain depends on group insertion order |
-# | `"shapley"` | What is feature $j$'s average marginal gain across coalitions $S \subseteq F \setminus \{j\}$? | Context required; any model | Exact requires $2^p$ refits; sampling takes $O(p \cdot \text{n\_permutations})$ |
-# | `"integrated_gradients"` | Along a path from baseline $b$ to query $x_i$, how much metric shift accumulates along $j$? | Context + smooth fit (`transforms=("none",), outlier_threshold=None, mixed_precision=False`) | Depends on baseline $b$ and fails across discrete quantile/rank transforms |
-# | `explain_context` | Which training **context rows** shift query $x_i$'s distribution? | Context required; `"gradient"` or `"loo"` | Gradient variant misses $y_{\text{ctx}}$ swaps and discrete rank jumps (unlike `"loo"`) |
+# | `"permutation"` | Performance drop when column $j$ shuffles across held-out rows? | No context; any model | Breaks correlations and queries off-manifold points |
+# | `"loco"` *(default w/ context)* | Score loss of a clone refitted **without** column $j$? | Context required; any model | Under-credits redundant features |
+# | `buildup` | How does $p(y \mid x_i)$ sharpen as groups enter sequentially? | Context required; any model | Gain depends on insertion order |
+# | `"shapley"` | Average marginal gain across coalitions $S \subseteq F \setminus \{j\}$? | Context required; any model | Exact needs $2^p$ refits; sampling uses `n_permutations` |
+# | `"integrated_gradients"` | Metric change accumulated along straight path from $b$ to $x_i$? | Context + smooth fit (`transforms=("none",)`, `outlier_threshold=None`, `mixed_precision=False`) | Depends on $b$ and fails on discrete ranks |
+# | `explain_context` | Which **context rows** shift query $x_i$'s distribution? | Context required; `"gradient"` or `"loo"` | Gradient misses $y_{\text{ctx}}$ swaps and rank jumps |
 #
+# %% [markdown]
 # #### Technical Note: Shapley and Integrated-Gradients Formulas
 #
-# - **Shapley attribution by refit** evaluates a score functional $v_i(S)$ (such
-#   as $-\mathrm{CRPS}_i$ or mean prediction) when the model refits on feature
-#   subset $S \subseteq F$:
+# - **Shapley by refit** evaluates score functional $v_i(S)$ (e.g., $-\mathrm{CRPS}_i$
+#   or mean prediction) on subset $S \subseteq F$, checking exact additivity
+#   ($v_i(\varnothing)$ uses Gaussian noise) via `explanation.sum_error`:
 #
 # $$
-# \phi_{ij} = \sum_{S \subseteq F \setminus \{j\}} \frac{|S|!\,(p - |S| - 1)!}{p!}\,\bigl[v_i(S \cup \{j\}) - v_i(S)\bigr],
+# \phi_{ij} = \sum_{S \subseteq F \setminus \{j\}} \frac{|S|!\,(p - |S| - 1)!}{p!}\,\bigl[v_i(S \cup \{j\}) - v_i(S)\bigr].
 # $$
 #
-#   where $v_i(\varnothing)$ refits on standard normal noise and exact additivity
-#   $\sum_{j=1}^p \phi_{ij} = v_i(F) - v_i(\varnothing)$ is checked directly
-#   through `explanation.sum_error` of shape `(n_metrics, n_rows)`.
 # - **Integrated gradients** accumulates path derivatives from context column
-#   means $b$ to $x_i$ (`DEFAULT_STEPS = 128` by default; Riemann error shrinks as
+#   means $b$ to $x_i$ (`DEFAULT_STEPS = 128`, shrinking Riemann error as
 #   `n_steps` grows):
 #
 # $$
-# \mathrm{IG}_{ij}(x_i; b) = (x_{ij} - b_j)\int_0^1 \frac{\partial v_i}{\partial x_j}\!\bigl(b + \alpha(x_i - b)\bigr)\,\mathrm{d}\alpha,
+# \mathrm{IG}_{ij}(x_i; b) = (x_{ij} - b_j)\int_0^1 \frac{\partial v_i}{\partial x_j}\!\bigl(b + \alpha(x_i - b)\bigr)\,\mathrm{d}\alpha.
 # $$
 #
-#   where $\alpha \in [0, 1]$ parameterizes the straight path.
-#
-# To check whether these attributions recover known materials physics (more
-# cement and longer curing strengthen concrete while excess water weakens it),
-# we free earlier models from GPU memory and fit a differentiable `TabICL`
-# model (`n_estimators=4`) on `tabarena_concrete_compressive_strength` (686
-# training rows, 344 test rows, compressive strength in MPa, evaluated at
-# `method="mode"`).
+# Next we free prior GPU memory and fit a smooth differentiable `TabICL` model
+# (`n_estimators=4`) on `tabarena_concrete_compressive_strength` (686 training
+# rows, 344 test rows, MPa, `method="mode"`).
 
 # %% Release prior VRAM and fit differentiable TabICL on concrete
+# 1. Free previous TabPFN models and CUDA cache before gradient attribution.
 release_models(
     globals(),
     [
@@ -1678,12 +1818,14 @@ release_models(
     ],
 )
 
+# 2. Load concrete compressive strength benchmark (686 train, 344 test).
 c_train, c_test = datasets.load_dataset(
     "tabarena_concrete_compressive_strength", split=True, fold=0
 )
 METRICS_C = ["crps", "nll", "mean"]
 X_c_eval, y_c_eval = c_test.X.iloc[:30], c_test.y[:30]
 
+# 3. Fit smooth full-precision TabICL (no discrete rank transforms) for IG.
 smooth_c = lazy.LazyModel(
     "tabicl", n_estimators=4, transforms=("none",),
     outlier_threshold=None, mixed_precision=False,
@@ -1698,6 +1840,7 @@ show_table(smooth_c.evaluate(c_test.X, c_test.y, method="mode").T, decimals=4)
 # via `sum_error`, and compare rankings in Table 5 and Figure 4C.
 
 # %% Compare permutation, LOCO, sampled Shapley, and IG on concrete (Table 5)
+# 1. Run all four global/local attribution methods on the same 30 mixes.
 perm_c = interp.explain(
     smooth_c, X_c_eval, y_c_eval, metric=METRICS_C,
     method="permutation", random_state=SEED,
@@ -1716,6 +1859,7 @@ ig_c = interp.explain(
     random_state=SEED,
 )
 
+# 2. Check additivity completeness error on the mean prediction metric.
 mean_idx = METRICS_C.index("mean")
 shap_err = float(np.max(np.abs(shap_c.sum_error[mean_idx])))
 ig_err = float(np.max(np.abs(ig_c.sum_error[mean_idx])))
@@ -1724,6 +1868,7 @@ print(
     f"IG: {ig_err:.2e} MPa"
 )
 
+# 3. Assemble Table 5 and compare rankings visually (Fig 4C).
 comp_c = pd.DataFrame({
     "perm_crps": perm_c.importance()["crps"],
     "loco_crps": loco_c.importance()["crps"],
@@ -1744,12 +1889,15 @@ plot_method_comparison(comp_c)
 # log axis.
 
 # %% Plot Shapley bars, beeswarm, and nonlinear curing-age curve (Fig 4D)
+# 1. Global Shapley bar summary across CRPS, NLL, and mean shift.
 shap_bar = shap_c.plot(METRICS_C)
 plt.show()
 
+# 2. Per-mix beeswarm showing positive vs. negative directional impacts.
 shap_bee = shap_c.plot("mean", kind="beeswarm", color_by="value", X=X_c_eval)
 plt.show()
 
+# 3. Extract curing-age Shapley effect on log-age axis to trace hydration.
 age_candidates = [col for col in X_c_eval.columns if "age" in col.lower()]
 age_col = age_candidates[0] if age_candidates else X_c_eval.columns[-1]
 fig, ax = plt.subplots(figsize=(5.6, 3.6), layout="constrained")
@@ -1779,6 +1927,7 @@ plt.show()
 # carries this same `plot_neighbors` view into multimodal posters and text.
 
 # %% Attribute query predictions back to individual context rows (Fig 4E)
+# 1. Rank training mixes pulling query row 0's mean strength up or down.
 ctx_c = interp.explain_context(
     smooth_c, X_c_eval.iloc[:3], y_c_eval[:3], c_train.X, c_train.y,
     metric=METRICS_C, method="gradient",
@@ -1786,6 +1935,7 @@ ctx_c = interp.explain_context(
 top_c0 = ctx_c.top(3, "mean", X_context=c_train.X)
 show_table(top_c0[top_c0["row"] == 0], decimals=2)
 
+# 2. Overlay predicted density beside influential context targets and strips.
 dens_plot = ctx_c.plot_density(
     0, model=smooth_c, X=X_c_eval.iloc[:3], metric="mean"
 )
@@ -1808,9 +1958,11 @@ plt.show()
 EX_INTERP_METHOD = "permutation"  # Try "loco" for exact column refits.
 EX_AGE_CUT = 14.0
 
+# 1. Partition held-out mixes by concrete curing age threshold.
 young_mask = (c_test.X[age_col] <= EX_AGE_CUT).to_numpy()
 mature_mask = (c_test.X[age_col] > EX_AGE_CUT).to_numpy()
 
+# 2. Run CRPS attribution within each physical age regime (capped at 80 rows).
 expl_young = interp.explain(
     smooth_c, c_test.X[young_mask].iloc[:80], c_test.y[young_mask][:80],
     c_train.X, c_train.y, metric=["crps"], method=EX_INTERP_METHOD,
@@ -1821,6 +1973,8 @@ expl_mature = interp.explain(
     c_train.X, c_train.y, metric=["crps"], method=EX_INTERP_METHOD,
     random_state=SEED,
 )
+
+# 3. Tabulate regime shift and plot side-by-side CRPS bars (Table 6, Fig 4F).
 regime_table = pd.DataFrame({
     f"crps (age <= {EX_AGE_CUT:.0f}d)": expl_young.importance()["crps"],
     f"crps (age > {EX_AGE_CUT:.0f}d)": expl_mature.importance()["crps"],
@@ -1846,6 +2000,7 @@ plot_regime_importance(regime_table, EX_AGE_CUT)
 RUN_DC1 = False  # Set True after the workshop (~1 GB download on first run).
 
 if RUN_DC1:
+    # 1. Free concrete model and fetch full LSST DESC DC1 catalog from Zenodo.
     release_models(globals(), ["smooth_c"])
     dc1_rng = np.random.default_rng(SEED)
 
@@ -1857,6 +2012,7 @@ if RUN_DC1:
     x_z_te = dc1_test.features("mag-color").iloc[qry_idx].reset_index(drop=True)
     z_te = dc1_test.redshift[qry_idx]
 
+    # 2. Evaluate full p(z) posteriors on DC1_GRID under scale="1+y".
     photoz = lazy.LazyModel("tabpfn", random_state=SEED).fit(x_z, z_tr)
     pdfs_z = photoz.predict_proba(x_z_te, y_grid=datasets.DC1_GRID)
     plotting.diagnostic_panel(
@@ -1873,6 +2029,7 @@ if RUN_DC1:
     )
     release_models(globals(), ["photoz"])
 
+    # 3. Repair spectroscopic selection bias with 200 calibration galaxies.
     dc1_split = datasets.fetch_dc1_biased(n_train=10_000, n_calibration=200)
     x_bias_z = dc1_split.biased.features("mag-color")
     z_bias_tr = dc1_split.biased.redshift
@@ -1911,31 +2068,29 @@ if RUN_DC1:
 # ---
 # ## 6. Wrapping Up and Looking Ahead to Day 2
 #
-# If you only carry one habit out of today's notebook, make it treating tabular
-# foundation models as full-distribution estimators rather than black-box point
-# regressors. Because `fit` caches context rows with zero weight updates, your
-# job shifts from writing training loops to curating the right context, checking
-# calibration on realistic test draws, and verifying what the model actually used.
+# Treat tabular foundation models as full-distribution estimators rather than
+# black-box point regressors. Because `fit` stores context rows with zero
+# gradient updates, your effort shifts from tuning training loops to curating
+# context and checking calibration on realistic draws.
 #
 # **Checklist before trusting a TFM run:**
-# - **Match test evaluation to real noise and support:** Keep target noise consistent when checking coverage, avoid extrapolating outside context bounds, and check whether custom `y_grid` limits clip density tails or require bin-mass rebinning ($\Delta w_j / \Delta y_j$).
-# - **Benchmark fairly and blend with intent:** Run pinned splits (`TabArena` / `CTR23`), check single-member performance before equal-weighting an ensemble (on `tabarena_houses`, weighting `4:1` kept `RMSE` and `NLL` within ~0.003 of TabPFN alone while cutting `cde_loss`), and fold ~150 representative rows into the context whenever survey selection shifts your sample.
-# - **Cross-check interpretability (`lazy.interp`):** Never attribute on context rows, keep loss signs (`-loss`) straight, and compare permutation or LOCO against `buildup`, Shapley (`sum_error`), integrated gradients, and `explain_context` so correlated features don't fool you.
+# - **Match evaluation to noise and support:** Keep target noise consistent when checking coverage, avoid extrapolating outside context bounds, and check whether custom `y_grid` limits clip density tails or require bin-mass rebinning ($\Delta w_j / \Delta y_j$).
+# - **Benchmark fairly and blend with intent:** Run pinned splits (`TabArena` / `CTR23`), inspect single-member scores before equal-weighting (`weights=[4, 1]` kept `RMSE` and `NLL` close to TabPFN alone while cutting `cde_loss`), and fold ~150 representative rows into context when selection shifts.
+# - **Cross-check interpretability (`lazy.interp`):** Never attribute on context rows, track `-loss` sign conventions, and verify permutation or LOCO against `buildup`, Shapley (`sum_error`), integrated gradients, and `explain_context`.
 #
+# %% [markdown]
 # ### Core `lazy` Quick Reference
 #
 # | Call | Purpose |
 # |---|---|
-# | `lazy.LazyModel("tabpfn", random_state=SEED)` | Unified scikit-learn estimator (`"tabpfn"`, `"tabicl"`, `"limix"`, `"tabfm"`, `"kumo"`, `"causilo"`, `"seldon"`) |
-# | `dist = model.predict_distribution(X_test)` | One forward pass returning `.mean()`, `.median()`, `.mode()`, `.pdf()`, `.cdf()`, `.ppf()`, `.interval()`, `.pit()`, `.rvs()`, `.on_grid(grid)` |
+# | `lazy.LazyModel("tabpfn", random_state=SEED)` | Unified estimator (`"tabpfn"`, `"tabicl"`, `"limix"`, `"tabfm"`, `"kumo"`, `"causilo"`, `"seldon"`) |
+# | `dist = model.predict_distribution(X_test)` | One pass returning `.mean()`, `.median()`, `.mode()`, `.pdf()`, `.cdf()`, `.ppf()`, `.interval()`, `.pit()`, `.rvs()`, `.on_grid(grid)` |
 # | `lazy.Grid.from_edges(edges, normalization="histogram")` | Mass-conserving binning for log transforms and domain grids |
 # | `lazy.LazyEnsembleModel(["tabpfn", "tabicl"])` | Geometric, linear, or quantile pooling across backends (`named_estimators_`) |
 # | `lazy.interp.explain(..., method=..., metric=...)` | Feature and grouped attribution across `"cde_loss"`, `"crps"`, `"nll"`, `"mean"` |
 # | `lazy.interp.buildup(...)` / `explain_context(...)` | Sequential single-row density sharpening and influential context rows |
 #
-# **Next in Day 2:** Real catalogs mix galaxy cutouts, text descriptions, and
-# light curves alongside numbers. In Day 2 we inspect pretrained embedding
-# geometry, balance modalities inside `lazy.Tabularizer`, adapt projections with
-# `AdaptiveReducer`, attribute predictions back to image pixels and word tokens,
-# and handle astronomical flux dynamic range (`stretch="item"` vs.
-# `stretch="context"`).
+# **Next in Day 2:** Real catalogs combine galaxy cutouts, text descriptions,
+# and light curves beside numbers, so Day 2 moves to pretrained encoders,
+# `lazy.Tabularizer`, `AdaptiveReducer`, pixel/token gradient cards, and
+# astronomical flux dynamic range (`stretch="item"` vs. `stretch="context"`).
