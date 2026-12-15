@@ -1049,6 +1049,13 @@ missing_stats = pd.DataFrame({
     "test_pct": (100.0 * test.X.notna().mean()).round(1),
 })
 show_table(missing_stats.loc[stat_cols], decimals=1)
+
+# %% [markdown]
+# Plotting completeness side by side (`Figure 1A`) confirms whether train and
+# test splits share the same missingness profile before modeling.
+
+# %% Plot train vs. test missingness bars across columns (Fig 1A)
+# Visualize non-null percentages across image, text, and tabular columns.
 plot_missingness(train.X, test.X, stat_cols)
 
 # %% [markdown]
@@ -1181,11 +1188,16 @@ print(f"Timing -> cold encode: {cold_s:.2f} s | cached reload: {warm_s:.3f} s")
 # empirical DINOv2 pairs spread well past that dashed null Gaussian, while
 # Figure 2B places query film 0 beside its top-5 visual nearest neighbors.
 
-# %% Check high-dimensional cosine concentration and nearest posters (Fig 2A, 2B)
-# 1. Compare empirical poster cosine histogram against isotropic 1/sqrt(d) null.
+# %% Check high-dimensional cosine concentration of posters (Fig 2A)
+# Compare poster cosine histogram against the isotropic 1/sqrt(d) null.
 plot_cosine_concentration(poster_emb, max_rows=500)
 
-# 2. Retrieve and display top-5 cosine neighbors for query film 0.
+# %% [markdown]
+# Retrieving query film 0's top-5 nearest neighbors (`Figure 2B`) verifies whether
+# those off-null cosine similarities correspond to visually coherent posters.
+
+# %% Display query poster beside top-5 DINOv2 nearest neighbors (Fig 2B)
+# Rank cosine neighbors in DINOv2 space and render poster comparison strip.
 query_idx = 0
 nn_idx, nn_sim = cosine_neighbors(poster_emb, query_idx, k=5)
 show_posters(
@@ -1350,7 +1362,7 @@ classical_map = {
     for c, kind in MODALITIES.items()
 }
 
-# %% Fit tabular, single-modality, classical, and neural arms (Table 1, Fig 3A)
+# %% Fit tabular, single-modality, classical, and neural arms (Table 1)
 # Evaluate all five arms on identical 3,000-context / 1,000-query splits.
 arms = {
     "table": {},
@@ -1363,6 +1375,13 @@ ablation_df = pd.DataFrame(
     {name: evaluate_multimodal(cols) for name, cols in arms.items()}
 ).T.drop(columns=["model"])
 show_table(ablation_df, decimals=4)
+
+# %% [markdown]
+# Figure 3A plots `CRPS` and `NLL` across all five arms so you can compare how
+# much each frozen modality and classical baseline improves density accuracy.
+
+# %% Plot modality ablation comparison bars (Fig 3A)
+# Display paired CRPS and NLL bars across all five feature combinations.
 plot_modality_ablation(
     ablation_df, "Pretrained vs. classical multimodal fusion"
 )
@@ -1376,7 +1395,7 @@ plot_modality_ablation(
 # dimension-proportional weighting (`weights=None`)? Edit `EX_ARMS` and compare
 # all five configurations in Figure 3B.
 
-# %% Explore 2: test individual text columns and weighting rules (Fig 3B)
+# %% Explore 2: tabulate individual text column and weighting scores
 EX_ARMS = {
     "name_only": ({"name": "text"}, {"weights": "equal"}),
     "tagline_only": ({"tagline": "text"}, {"weights": "equal"}),
@@ -1385,12 +1404,19 @@ EX_ARMS = {
     "all_width_wt": (MODALITIES, {"weights": None}),
 }
 
-# Run each modality/weighting setting and plot CRPS/NLL bars (Fig 3B).
+# Run each modality/weighting setting and print summary table.
 ex_ablation = pd.DataFrame({
     label: evaluate_multimodal(col_map, **kw)
     for label, (col_map, kw) in EX_ARMS.items()
 }).T.drop(columns=["model"])
 show_table(ex_ablation, decimals=4)
+
+# %% [markdown]
+# Plotting the five ablation arms side by side (`Figure 3B`) highlights the cost
+# of unscaled high-dimensional concatenation (`weights=None`).
+
+# %% Plot text-column and variance-weighting ablation bars (Fig 3B)
+# Compare CRPS and NLL across individual text columns and weighting schemes.
 plot_modality_ablation(ex_ablation, "Text column & variance-weighting ablation")
 
 # %% [markdown]
@@ -1420,6 +1446,13 @@ for n_col in BUDGET_WIDTHS:
 budget_df = pd.DataFrame(budget_rows).set_index("model")
 budget_df.index = [f"n_columns={c}" for c in BUDGET_WIDTHS]
 show_table(budget_df, decimals=4)
+
+# %% [markdown]
+# `Figure 4A` tracks how `CRPS` (left axis) and `RMSE` (right dashed axis) level
+# off as more principal components enter the fused table.
+
+# %% Plot Tabularizer column-budget sweep (Fig 4A)
+# Plot CRPS beside RMSE across retained component widths.
 plot_budget_sweep(budget_df)
 
 # %% [markdown]
@@ -1493,6 +1526,13 @@ row_mlp16, _ = score_distribution(
 )
 comp_reducer_df = pd.DataFrame([row_pca16, row_mlp16]).set_index("model")
 show_table(comp_reducer_df, decimals=4)
+
+# %% [markdown]
+# `Figure 4B` plots validation `NLL` against episodic gradient steps beside the
+# final `PCA-16` vs. `Adaptive MLP` density score bars.
+
+# %% Plot AdaptiveReducer validation trajectory and PCA-16 comparison (Fig 4B)
+# Inspect optimization curve, best checkpoint marker, and CRPS/RMSE bars.
 plot_reducer_history(
     pd.DataFrame(adaptive_pipe[0].history_),
     adaptive_pipe[0].best_step_, comp_reducer_df,
@@ -1560,8 +1600,12 @@ ens_geo = build_pool("geometric").fit(X_ctx, y_ctx)
 ens_lin = build_pool("linear").fit(X_ctx, y_ctx)
 pipe_classical, pipe_pretrained = ens_geo.named_estimators_.values()
 
-# %% Score all four arms on a shared grid and plot PDFs (Table 2, Fig 4D, 4E)
-# 1. Evaluate all four models on ens_geo.grid_ and capture first two film PDFs.
+# %% [markdown]
+# `Table 2` scores all four arms (`Classical`, `Pretrained`, `Geometric pool`,
+# `Linear pool`) on the shared `ens_geo.grid_` without refitting.
+
+# %% Score all four ensemble arms on the shared pool grid (Table 2)
+# Evaluate individual arms and both 1:2 pools on common_grid, caching PDFs.
 ens_rows, ens_pit, ens_pdfs = [], {}, {}
 common_grid = ens_geo.grid_
 film_idx = [0, 1]
@@ -1581,9 +1625,24 @@ for label, est in [
     ens_pit[label] = pit_e
     ens_pdfs[label] = dist_e.on_grid(common_grid)[film_idx]
 
-# 2. Show Table 2, PIT/coverage calibration (Fig 4D), and zoomed PDFs (Fig 4E).
 show_table(pd.DataFrame(ens_rows).set_index("model"), decimals=4)
+
+# %% [markdown]
+# Applying Day 1's UQ guide (`PIT histogram`, `PIT Q-Q`, and empirical coverage
+# in `Figure 4D`), watch how `Geometric pool` stays tightly calibrated near the
+# 1:1 line while tracking `Pretrained`.
+
+# %% Plot calibration trio across ensemble arms (Fig 4D)
+# Render PIT histogram, Q-Q diagonal, and coverage curves from cached arrays.
 plot_calibration_trio(ens_pit)
+
+# %% [markdown]
+# `Figure 4E` zooms into two individual test films so you can compare how the
+# `Geometric pool` sharpens consensus probability mass relative to the `Linear`
+# mixture and weaker `Classical` density.
+
+# %% Overlay predicted PDFs for two test films across ensemble arms (Fig 4E)
+# Plot conditional rating PDFs for test rows 0 and 1 on common_grid.
 plot_ensemble_pdfs(
     common_grid, ens_pdfs, y_qry[film_idx],
     list(X_qry["name"].iloc[film_idx]),
@@ -1597,7 +1656,7 @@ plot_ensemble_pdfs(
 # per ensemble estimator (`n_estimators` bags total), cutting runtime while
 # trading a little single-bag capacity (`Figure 4F`).
 
-# %% Test runtime vs accuracy trade-off of context bagging (Fig 4F)
+# %% Test runtime vs accuracy trade-off of context bagging
 # Free pools first, then sweep bag_size in (None, 1000, 500).
 release_models(
     globals(),
@@ -1623,6 +1682,13 @@ for bag in BAG_SIZES:
 
 bag_df = pd.DataFrame(bag_rows).set_index("model")
 show_table(bag_df, decimals=4)
+
+# %% [markdown]
+# > **Reading Figure 4F:** Watch wall-clock fit-plus-predict latency drop left to
+# > right across `bag_size` while checking how lightly `CRPS` rises.
+
+# %% Plot context bagging runtime vs. CRPS trade-off (Fig 4F)
+# Plot runtime beside distributional accuracy across context bag sizes.
 plot_bag_tradeoff(bag_df)
 
 # %% [markdown]
@@ -1634,11 +1700,14 @@ plot_bag_tradeoff(bag_df)
 # pipeline boundaries (`"input"`, `"tabularizer['name']"`,
 # `"tabularizer['tagline']"`, `"tabularizer['themes']"`,
 # `"tabularizer['poster']"`, `"tabularizer"`), while
-# `interp.groups_by(pipe, X, by="modality")` bundles raw columns into
-# `"tabular"`, `"image"`, and `"text"` so permutation importance scores each
-# modality as a unit (`Figure 5A`).
+# `interp.groups_by(pipe, X, by="modality")` bundles columns by modality.
+#
+# Just as grouping California coordinates kept `Latitude` and `Longitude`
+# together in Day 1, shuffling an entire `"image"`, `"text"`, or `"tabular"`
+# block at once (`Figure 5A`) measures how much removing that whole information
+# channel worsens held-out `CRPS` and `NLL`.
 
-# %% Reclaim VRAM, inspect stages, and attribute scores by modality (Fig 5A)
+# %% Reclaim VRAM, inspect stages, and tabulate modality importance
 # 1. Free Section 4 objects and fit unified multimodal baseline on 3,000 rows.
 release_models(
     globals(),
@@ -1651,7 +1720,7 @@ base_pipe = lazy.make_pipeline(
     lazy.LazyModel("tabpfn", n_estimators=4, random_state=SEED),
 ).fit(X_ctx, y_ctx)
 
-# 2. List pipeline boundaries and run modality-grouped permutation importance.
+# 2. List pipeline boundaries and compute modality-grouped permutation scores.
 print("Pipeline stages:", interp.stages(base_pipe))
 mod_groups = interp.groups_by(base_pipe, X_qry, by="modality")
 print("Modality groups:", {k: len(v) for k, v in mod_groups.items()})
@@ -1665,8 +1734,14 @@ mod_expl = interp.explain(
     groups=mod_groups,
     random_state=SEED,
 )
-print("Modality-level permutation importance (positive = improves score):")
 show_table(mod_expl.importance(), decimals=4)
+
+# %% [markdown]
+# Figure 5A plots the modality ranking with bootstrap confidence intervals over
+# the 300 test films (`positive = keeps that modality helpful`).
+
+# %% Plot modality-level permutation importance bars (Fig 5A)
+# Bar height shows CRPS and NLL drop when each modality stays unshuffled.
 mod_plot = mod_expl.plot(["crps", "nll"], uncertainty="bootstrap")
 plt.show()
 
@@ -1674,13 +1749,9 @@ plt.show()
 # For pixel- and word-level query attribution (`plotting.plot_row`, `Figure 5B`),
 # setting `transforms=("none",)` and `outlier_threshold=None` on `LazyModel`
 # (with `mixed_precision=False`, `N_GRAD_CTX = 300`, `n_columns=30`) lets
-# autograd differentiate a test query back through TabPFN, PCA, DINOv2 pixels,
-# and E5 tokens inside 15 GB T4 VRAM. Since 15 Letterboxd posters have shape
-# `(230, 344)` instead of `(230, 345)`, we filter to `(230, 345)` first.
-#
-# Next, `ctx_expl.plot_neighbors` (`Figure 5C`) sets `through_encoders=False`
-# and places the query film above up to three positive- and three
-# negative-influence training films (up to seven strips total).
+# autograd differentiate a single query back through TabPFN, PCA, DINOv2
+# patches, and E5 tokens inside 15 GB T4 VRAM. Since 15 Letterboxd posters have
+# shape `(230, 344)` instead of `(230, 345)`, we filter to `(230, 345)` first.
 
 # %% Fit differentiable multimodal pipeline on uniform-size posters
 # 1. Release base_pipe and keep uniform (230, 345) context posters for baseline.
@@ -1698,6 +1769,11 @@ grad_pipe = lazy.make_pipeline(
         outlier_threshold=None, mixed_precision=False, random_state=SEED,
     ),
 ).fit(X_ctx_grad, y_ctx_grad)
+
+# %% [markdown]
+# On `Figure 5B`, warm-shaded `14x14` poster regions and highlighted words push
+# predicted rating **up** while cool-shaded regions pull it **down**, alongside
+# standard tabular feature bars.
 
 # %% Render end-to-end pixel and token attribution card (Fig 5B)
 # 1. Select a held-out query film with uniform poster shape and present text.
@@ -1734,9 +1810,23 @@ card = plotting.plot_row(
     row_expl, 0, X=X_qry_num.iloc[[demo_row]], model=grad_pipe, patch=14,
 )
 print(card.caption)
-show_table(card.summary, decimals=4)
 plt.show()
 free_gpu_memory()
+
+# %% [markdown]
+# Printing `card.summary` tabulates the aggregated gradient totals across images,
+# text fields, and tabular predictors backing Figure 5B.
+
+# %% Tabulate per-modality summary for the explained test film
+# Display per-source gradient attribution totals from card.summary.
+show_table(card.summary, decimals=4)
+
+# %% [markdown]
+# Just like `plot_neighbors` on concrete mixes in Day 1, `explain_context`
+# (`Figure 5C`) ranks which historical context films pull the query prediction
+# upward or downward. Setting `through_encoders=False` computes gradients at
+# the frozen embedding boundary so the query poster and top three positive/negative
+# films display fast.
 
 # %% Attribute query prediction to training context films (Fig 5C)
 # Compute embedding-level context gradients for speed and plot strips.
@@ -1790,13 +1880,21 @@ row_full, pit_full = score_distribution(
 print(f"Full split fit: {fit_s:.1f} s | single pass: {pred_s:.1f} s")
 show_table(pd.DataFrame([row_full]).set_index("model"), decimals=4)
 
-# %% Plot full-split diagnostics, uncertain films, and reclaim VRAM (Fig 6A, 6B)
-# Compute medians and 68% intervals, plot diagnostics, then free VRAM.
+# %% Plot full-split parity and PIT calibration diagnostics (Fig 6A)
+# Compute medians and 68% intervals, then plot parity and calibration curves.
 pdfs_full = dist_full.on_grid(grid_full)
 med_full = metrics.grid_point_estimate(grid_full, pdfs_full, "median")
 lo_full, hi_full = dist_full.interval(0.68).T
 
 plot_full_split_diagnostics(test.y, med_full, pit_full)
+
+# %% [markdown]
+# `Figure 6B` inspects the four held-out films carrying the widest 68% credible
+# intervals so you can see whether ambiguous posters or missing text drove
+# broader uncertainty.
+
+# %% Inspect the four most uncertain test films and reclaim VRAM (Fig 6B)
+# Plot PDFs for the widest 68% intervals and free GPU checkpoints.
 plot_uncertain_films(test.X, test.y, grid_full, pdfs_full, lo_full, hi_full)
 release_models(globals(), ["final_pipe"])
 
@@ -1826,15 +1924,20 @@ release_models(globals(), ["final_pipe"])
 # Once labeled samples reach $N \gtrsim 3{,}000$ and flux drives signal, switch
 # to `lazy.encoders.Network` + `lazy.encoders.Supervised`.
 
-# %% Synthetic galaxy cutout dynamic-range comparison + Zoobot stretch check (Fig 6C)
-# 1. Generate 20 synthetic 64x64x3 gri galaxy cutouts across 3 dex in peak flux.
+# %% Visualize per-galaxy item stretch vs. clipped context stretch (Fig 6C)
+# Generate 20 synthetic 64x64x3 gri cutouts across 3 dex and plot stretches.
 syn_cutouts, syn_peaks = make_synthetic_galaxy_cutouts(20, rng)
 ctx_stack = np.stack(syn_cutouts, axis=0)
 ctx_low = np.percentile(ctx_stack, 1.0, axis=(0, 1, 2))
 ctx_high = np.percentile(ctx_stack, 99.0, axis=(0, 1, 2))
 plot_galaxy_stretches(syn_cutouts, ctx_low, ctx_high)
 
-# 2. Contrast per-galaxy ("item") vs. global ("context") Zoobot output bounds.
+# %% [markdown]
+# Checking `Zoobot`'s numeric stretch metadata table confirms how `"item"` keeps
+# brightness bounds cleanly while `"context"` saturates bright cores.
+
+# %% Check Zoobot dynamic-range metadata and clipping fractions
+# Contrast per-galaxy ("item") vs. global ("context") Zoobot output bounds.
 cutout_series = pd.Series(syn_cutouts, dtype=object)
 zoobot_item = encoders.get_encoder(
     "image", model="zoobot-encoder-convnext_nano", stretch="item"
@@ -1855,7 +1958,6 @@ print(
     zoobot_ctx.clipped_.round(4),
 )
 
-# 3. Inspect tracked peak bounds and saturation across faint-to-bright objects.
 zoo_df = pd.DataFrame({
     "peak_r_true": syn_peaks[:, 1],
     "item_low1": zoo_item_out[:, -5],
@@ -1953,8 +2055,8 @@ if RUN_PLASTICC:
 # (`"multabench_mango_mass"`, 546 rows) to test whether `Tabularizer` fusion beats
 # tabular columns alone and see which modality drives `groups_by` in Figure 6D.
 
-# %% Explore 3: benchmark another MulTaBench table and modality importance (Fig 6D)
-# 1. Clear prior models and run the shared MulTaBench comparison helper
+# %% Explore 3: benchmark another MulTaBench table
+# Clear prior models and run the shared MulTaBench comparison helper.
 release_models(globals(), ["final_pipe", "m_tab_ex", "m_mm_ex"])
 EX_MTB_DATASET = "multabench_chocolate_bar_ratings"
 
@@ -1963,7 +2065,12 @@ ex_summary, m_mm_ex, te_ex = benchmark_multabench_dataset(
 )
 show_table(ex_summary, decimals=4)
 
-# 2. Group predictors by modality and score permutation importance
+# %% [markdown]
+# > **Reading Figure 6D:** Group predictors by modality and check whether
+# > `"text"` or `"tabular"` accounts for the density improvement on this dataset.
+
+# %% Plot modality-level permutation importance for Explore 3 (Fig 6D)
+# Group predictors by modality, plot bootstrap bars, and free temporary state.
 ex_groups = interp.groups_by(m_mm_ex, te_ex.X, by="modality")
 ex_expl = interp.explain(
     m_mm_ex,
@@ -1974,9 +2081,6 @@ ex_expl = interp.explain(
     groups=ex_groups,
     random_state=SEED,
 )
-show_table(ex_expl.importance(), decimals=4)
-
-# 3. Plot bootstrap uncertainty intervals and free the temporary pipeline
 ex_bar = ex_expl.plot(["crps", "nll"], uncertainty="bootstrap")
 plt.show()
 release_models(globals(), ["m_mm_ex"])

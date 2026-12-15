@@ -47,9 +47,9 @@
 # |---|---|---|---|
 # | **0. Setup and Helpers** | 0:00 to 0:08 | Colab T4 switch, install, hardware check, and display helpers | GPU diagnostics and estimator registry |
 # | **1. How TFMs Work** | 0:08 to 0:28 | Chirp gap puzzle, `predict_distribution()`, PPD & scoring demos, extrapolation limit, **Explore 1** | **Fig 1A to 1E, Table 1** |
-# | **2. `lazy` API & Grids** | 0:28 to 0:46 | Pinned `TabArena` / `CTR23` splits, 5-model `tabarena_houses` weighted pool, `Grid` log transform *(Optional Skip A)*, **Explore 2** | **Table 2, Table 3, Fig 2A to 2D** |
+# | **2. `lazy` API & Grids** | 0:28 to 0:46 | Pinned `TabArena` / `CTR23` splits, 5-model `airfoil` pool, UQ/PIT guide, `Grid` log transform *(Optional Skip A)*, **Explore 2** | **Table 2, Table 3, Fig 2A to 2E** |
 # | **3. Shift & Efficiency** | 0:46 to 1:05 | Sample-efficiency curve vs. GBT, covariate-shift diagnosis, 150-row in-context repair, **Explore 3** | **Fig 3A, Table 4, Fig 3B, Fig 3C** |
-# | **4. `lazy.interp`** | 1:05 to 1:27 | `houses` permutation/groups/`buildup`, method guide, `concrete` LOCO/Shapley/IG/`explain_context`, **Explore 4** *(Skip B)* | **Fig 4A to 4F, Table 5, Table 6** |
+# | **4. `lazy.interp`** | 1:05 to 1:27 | `houses` permutation/groups/`buildup`, method guide, `concrete` LOCO/Shapley/IG/`explain_context`, **Explore 4** *(Skip B)* | **Fig 4A to 4J, Table 5, Table 6** |
 # | **5. Optional DC1 Photo-$z$** | Post-workshop | Real LSST DESC DC1 photometric redshifts (`RUN_DC1 = False`, ~1 GB Zenodo download) | `diagnostic_panel`, biased-split repair |
 # | **6. Wrapping Up** | 1:27 to 1:30 | Practical takeaways, API quick reference, and Day 2 preview | Checklist and cheat sheet |
 #
@@ -114,6 +114,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
+from scipy import stats
 import sklearn
 from sklearn import ensemble
 from sklearn import gaussian_process
@@ -614,10 +615,13 @@ def plot_distractor_impact(
     plt.show()
 
 
-def plot_houses_benchmark(rows_df: pd.DataFrame) -> None:
-    """Plots 5-model RMSE alongside 3-TFM CRPS on tabarena_houses."""
+def plot_tabarena_benchmark(
+    rows_df: pd.DataFrame,
+    target_units: str = "dB",
+) -> None:
+    """Plots 5-model RMSE alongside 3-TFM CRPS with value labels."""
     fig, (ax_rmse, ax_crps) = plt.subplots(
-        1, 2, figsize=(9.6, 3.2), layout="constrained"
+        1, 2, figsize=(9.8, 3.2), layout="constrained"
     )
     names = list(rows_df.index)
     colors = [
@@ -625,9 +629,16 @@ def plot_houses_benchmark(rows_df: pd.DataFrame) -> None:
     ]
     y_pos = np.arange(len(names))
     ax_rmse.barh(y_pos, rows_df["rmse"], color=colors)
+    max_rmse = float(rows_df["rmse"].max())
+    for idx, val in enumerate(rows_df["rmse"]):
+        ax_rmse.text(
+            float(val) + 0.02 * max_rmse, idx, f"{val:.2f}",
+            va="center", fontsize=8,
+        )
     ax_rmse.set_yticks(y_pos, names)
     ax_rmse.invert_yaxis()
-    ax_rmse.set_xlabel("RMSE (log USD, lower is better)")
+    ax_rmse.set_xlim(0.0, max_rmse * 1.16)
+    ax_rmse.set_xlabel(f"RMSE ({target_units}, lower is better)")
     ax_rmse.set_title("Point accuracy across all 5 models")
 
     tfm_df = rows_df.dropna(subset=["crps"])
@@ -635,10 +646,54 @@ def plot_houses_benchmark(rows_df: pd.DataFrame) -> None:
     ax_crps.barh(
         y_tfm, tfm_df["crps"], color=["#0072B2", "#009E73", "#56B4E9"]
     )
+    max_crps = float(tfm_df["crps"].max())
+    for idx, val in enumerate(tfm_df["crps"]):
+        ax_crps.text(
+            float(val) + 0.02 * max_crps, idx, f"{val:.3f}",
+            va="center", fontsize=8,
+        )
     ax_crps.set_yticks(y_tfm, tfm_df.index)
     ax_crps.invert_yaxis()
-    ax_crps.set_xlabel("CRPS (log USD, lower is better)")
+    ax_crps.set_xlim(0.0, max_crps * 1.18)
+    ax_crps.set_xlabel(f"CRPS ({target_units}, lower is better)")
     ax_crps.set_title("Full-density score across TFM backends")
+    plt.show()
+
+
+def plot_uq_rosetta_stone(seed: int = 42) -> None:
+    """Plots synthetic PIT histograms, Q-Q curves, and coverage regimes."""
+    y_true = np.random.default_rng(seed).normal(0.0, 1.0, size=4_000)
+    regimes = [
+        ("Calibrated N(0, 1)", stats.norm.cdf(y_true), "#0072B2", "-"),
+        (
+            "Overconfident (narrow)", stats.norm.cdf(y_true / 0.5),
+            "#D55E00", "-",
+        ),
+        (
+            "Underconfident (wide)", stats.norm.cdf(y_true / 2.0),
+            "#009E73", "-",
+        ),
+        ("Biased high (+0.7)", stats.norm.cdf(y_true - 0.7), "#CC79A7", "--"),
+    ]
+    fig, (ax_pit, ax_qq, ax_cov) = plt.subplots(
+        1, 3, figsize=(11.4, 3.5), layout="constrained"
+    )
+    for name, pit_vals, col, ls in regimes:
+        plotting.plot_pit(
+            pit_vals, ax=ax_pit, n_bins=12, label=name, color=col, ls=ls
+        )
+        plotting.plot_pit_qq(
+            pit_vals, ax=ax_qq, label=name, color=col, ls=ls
+        )
+        plotting.plot_coverage(
+            pit_vals, ax=ax_cov, label=name, color=col, ls=ls
+        )
+    ax_pit.set(ylim=(0.0, 4.1), title="PIT histogram (failure shapes)")
+    ax_qq.set_title("PIT Q-Q (empirical vs. uniform)")
+    ax_cov.set_title("Empirical vs. nominal coverage")
+    ax_pit.legend(loc="upper center", fontsize=7.5, frameon=False)
+    ax_qq.legend(loc="upper left", fontsize=7.5, frameon=False)
+    ax_cov.legend(loc="lower right", fontsize=7.5, frameon=False)
     plt.show()
 
 
@@ -718,36 +773,65 @@ def plot_fold_comparison(
     plt.show()
 
 
+def _plot_sweep_metrics(
+    ax_cov: plt.Axes,
+    ax_ks: plt.Axes,
+    sweep_df: pd.DataFrame,
+    shift_col: str,
+    n_eval: int,
+) -> None:
+    """Plots empirical coverage and PIT KS distance on separate panels."""
+    cal_counts = sweep_df.index.to_numpy()
+    ax_cov.plot(
+        cal_counts, sweep_df["cov_68"], "o-", color="#0072B2", lw=1.7,
+        label="68% empirical",
+    )
+    ax_cov.plot(
+        cal_counts, sweep_df["cov_95"], "s-", color="#D55E00", lw=1.7,
+        label="95% empirical",
+    )
+    ax_cov.axhline(0.68, color="#0072B2", ls=":", lw=1.1, label="Nominal 0.68")
+    ax_cov.axhline(0.95, color="#D55E00", ls=":", lw=1.1, label="Nominal 0.95")
+    ax_cov.set(
+        xlabel="Calibration rows added", ylabel="Empirical coverage",
+        ylim=(0.55, 1.04), title=f"Coverage recovery ({shift_col})",
+    )
+    ax_cov.legend(loc="lower right", fontsize=7.5, frameon=False)
+
+    ks_noise = 1.358 / np.sqrt(max(n_eval, 1))
+    ax_ks.axhspan(
+        0.0, ks_noise, color="0.80", alpha=0.45,
+        label=f"95% uniform band ({ks_noise:.3f})",
+    )
+    ax_ks.plot(
+        cal_counts, sweep_df["pit_ks"], "o-", color="#009E73", lw=1.8,
+        label="Observed PIT KS",
+    )
+    ks_top = max(float(sweep_df["pit_ks"].max()), ks_noise) * 1.25
+    ax_ks.set(
+        xlabel="Calibration rows added", ylabel="PIT KS distance",
+        ylim=(0.0, ks_top), title="PIT uniformity (lower is better)",
+    )
+    ax_ks.legend(loc="upper right", fontsize=7.5, frameon=False)
+
+
 def plot_calibration_sweep(
     sweep_df: pd.DataFrame,
     pit_before: npt.ArrayLike,
     pit_after: npt.ArrayLike,
     cal_n: int,
     shift_col: str,
+    n_eval: int = 2_000,
 ) -> None:
-    """Plots PIT KS and 68% coverage across calibration sample sizes."""
-    fig, (ax_sw, ax_pit) = plt.subplots(
-        1, 2, figsize=(9.4, 3.3), layout="constrained"
+    """Plots coverage, PIT KS distance, and PIT shift recovery vs. count."""
+    fig, (ax_cov, ax_ks, ax_pit) = plt.subplots(
+        1, 3, figsize=(11.4, 3.4), layout="constrained"
     )
-    cal_counts = sweep_df.index.to_numpy()
-    ax_sw.plot(
-        cal_counts, sweep_df["pit_ks"], "o-", color="#0072B2", lw=1.8,
-        label="PIT KS (lower is better)",
-    )
-    ax_sw.plot(
-        cal_counts, sweep_df["cov_68"], "s--", color="#D55E00", lw=1.6,
-        label="Empirical 68% coverage",
-    )
-    ax_sw.axhline(0.68, color="black", ls=":", lw=1.0, label="Nominal 0.68")
-    ax_sw.set_xlabel("Calibration rows added")
-    ax_sw.set_ylabel("Metric value")
-    ax_sw.set_title(f"Calibration recovery under {shift_col} shift")
-    ax_sw.legend(fontsize=8, frameon=False)
-
+    _plot_sweep_metrics(ax_cov, ax_ks, sweep_df, shift_col, n_eval)
     plotting.plot_pit(pit_before, ax=ax_pit, label="0 cal rows")
     plotting.plot_pit(pit_after, ax=ax_pit, label=f"+ {cal_n} cal rows")
-    ax_pit.set_title("PIT distribution before vs. after")
-    ax_pit.legend(fontsize=8, frameon=False)
+    ax_pit.set_title("PIT before vs. max repair")
+    ax_pit.legend(fontsize=7.5, frameon=False)
     plt.show()
 
 
@@ -1166,7 +1250,7 @@ p_cal = p_cal / np.sum(p_cal * demo_grid.widths)
 p_over = gaussian_pdf(y_demo_grid, 0.0, 0.45)
 p_under = gaussian_pdf(y_demo_grid, 0.0, 2.40)
 
-# 3. Score every density with lazy.metrics and plot PIT histograms.
+# 3. Evaluate proper scores on lazy.metrics and render Figure 1C.
 demo_scores, demo_panel = {}, {}
 for name, pdf_1d in [
     ("Calibrated (bimodal)", p_cal),
@@ -1187,7 +1271,6 @@ for name, pdf_1d in [
     demo_panel[name] = (pdf_1d, np.interp(y_draws, y_demo_grid, cdf_1d))
 
 demo_df = pd.DataFrame(demo_scores).T
-show_table(demo_df, decimals=3)
 y_star_demo = float(y_draws[int(np.argmax(y_draws > 1.2))])
 plot_scoring_and_pit_demo(y_demo_grid, demo_panel, y_star_demo, demo_df)
 
@@ -1300,9 +1383,16 @@ for n_noise in (0, EX_N_DISTRACTORS):
     ex_rows.append(row_ex)
     ex_pdfs[n_noise] = dist_ex.on_grid(ex_grid)
 
-# 3. Tabulate scores and inspect density slice at middle gap.
+# 3. Tabulate clean d=1 vs. distractor-padded scores.
 ex_df = pd.DataFrame(ex_rows).set_index("model")
 show_table(ex_df, decimals=4)
+
+# %% [markdown]
+# Next, plot the metric jump next to a middle-gap conditional density slice
+# (`Figure 1E`) to see how uninformative columns broaden and bias the posterior.
+
+# %% Plot distractor impact on accuracy and middle-gap density (Fig 1E)
+# Compare clean d=1 fit vs. noise-padded fit at the middle chirp gap.
 gap_mid_idx = len(y_te_ex) // (2 * max(EX_N_GAPS, 1))
 plot_distractor_impact(
     ex_df, ex_grid, ex_pdfs[0], ex_pdfs[EX_N_DISTRACTORS],
@@ -1335,108 +1425,150 @@ tabarena_tasks = catalog[catalog.index.str.startswith("tabarena_")][
 show_table(tabarena_tasks, decimals=0)
 
 # %% [markdown]
-# #### One Split, Five Models (`tabarena_houses`)
+# #### One Split, Five Models (`tabarena_airfoil_self_noise`)
 #
-# Every backend in `lazy` shares the same scikit-learn interface, so swapping
-# `tabpfn` (5,000 histogram buckets, strong GPU accuracy, non-commercial
-# weights) for `tabicl` (999 quantiles, BSD license, fast on CPU) or pooling them
-# together takes only a couple lines.
+# Every backend in `lazy` shares one scikit-learn interface, so swapping `tabpfn`
+# (5,000 histogram buckets, strong GPU accuracy, non-commercial weights) for
+# `tabicl` (999 quantiles, BSD license, fast on CPU) or pooling them together in
+# `LazyEnsembleModel` takes two lines.
 #
-# On fold 0 of `tabarena_houses` (13,760 training rows, 6,880 test rows,
-# predicting natural-log median house value `LnMedianHouseValue` in log US
-# dollars), we combine them with a **weighted geometric pool**:
+# When members perform comparably with distinct structural errors, a **geometric
+# pool** sharpens consensus peaks while lowering variance:
 #
 # $$
 # p_{\text{pool}}(y \mid x) \propto \prod_{k=1}^K \bigl(p_k(y \mid x) + \epsilon\bigr)^{w_k},
 # $$
 #
-# where `LazyEnsembleModel` normalizes `weights=[4, 1]` to $(0.8, 0.2)$ and
-# adds a small floor $\epsilon$ (`1e-10` times uniform grid density) to avoid
-# log-zero collapse.
+# with equal weights $w_k = 1/K$ and floor $\epsilon$ (`1e-10` times uniform grid
+# density). Here we blend `TabPFN(4)` and `TabICL(8)` on fold 0 of
+# `tabarena_airfoil_self_noise` (1,002 train, 501 test, sound pressure in dB).
+#
+# > **Note on `EnsembleSizeWarning`:** `lazy` warns below 3,000 context rows
+# > because a trailing member can drag an equal pool down on small tables; here
+# > both models sit close enough that pooling wins across every metric.
 
-# %% Load tabarena_houses and fit the weighted TabPFN + TabICL geometric pool
-# 1. Load pinned fold 0 of tabarena_houses.
-train_h, test_h = datasets.load_dataset("tabarena_houses", split=True, fold=0)
-print(f"{train_h.description} | {len(train_h):,} train, {len(test_h):,} test")
+# %% Load airfoil benchmark and fit standalone TFMs alongside their geometric pool
+# 1. Load pinned fold 0 of tabarena_airfoil_self_noise (1,002 train, 501 test).
+train_a, test_a = datasets.load_dataset(
+    "tabarena_airfoil_self_noise", split=True, fold=0
+)
+print(f"{train_a.description} | {len(train_a):,} train, {len(test_a):,} test")
 
-# 2. Fit weighted 4:1 geometric pool (TabPFN + TabICL), caching both contexts.
-pool_h = lazy.LazyEnsembleModel(
+# 2. Fit the 1:1 geometric pool alongside standalone TabPFN and TabICL models.
+# (Standalone fits avoid category-encoding mismatches on raw test_a.X.)
+pool_a = lazy.LazyEnsembleModel(
     [
         lazy.LazyModel("tabpfn", n_estimators=4, random_state=SEED),
         lazy.LazyModel("tabicl", n_estimators=8, random_state=SEED),
     ],
     pooling="geometric",
-    weights=[4, 1],
     random_state=SEED,
+).fit(train_a.X, train_a.y)
+tabpfn_a = lazy.LazyModel("tabpfn", n_estimators=4, random_state=SEED).fit(
+    train_a.X, train_a.y
 )
-t0 = time.perf_counter()
-pool_h.fit(train_h.X, train_h.y)
-pool_fit_s = time.perf_counter() - t0
-print(f"Ensemble fit (caches both TFM contexts): {pool_fit_s:.2f} s")
-
-# 3. Extract fitted member estimators without extra training passes.
-tabpfn_h = pool_h.named_estimators_["tabpfn"]
-tabicl_h = pool_h.named_estimators_["tabicl"]
+tabicl_a = lazy.LazyModel("tabicl", n_estimators=8, random_state=SEED).fit(
+    train_a.X, train_a.y
+)
 
 # %% [markdown]
-# Unpacking `pool_h.named_estimators_` lets us evaluate both individual TFMs
-# and the 4:1 geometric pool on the shared `pool_h.grid_` alongside
-# `HistGradientBoostingRegressor` and standardized `Ridge` (`Table 2`,
-# `Figure 2A`). Notice on this fold that giving `TabPFN` 4:1 weight cuts
-# `cde_loss` (`-5.2330` vs. `-4.8583` for TabPFN alone) while keeping `RMSE` (`0.1820`
-# vs. `0.1808`), `CRPS` (`0.0801` vs. `0.0797`), and `NLL` (`-0.7869` vs.
-# `-0.7900`) close to TabPFN alone at roughly 2.7x prediction time.
+# Evaluating all three TFM estimators on the shared `pool_a.grid_` alongside
+# `HistGradientBoostingRegressor` (with native category support) and a numeric
+# `Ridge` baseline (`Table 2`, `Figure 2A`) puts the ensemble gain cleanly in view:
+# the 1:1 geometric pool beats both standalone TFMs on `RMSE` (`0.9093` vs.
+# `0.9291`), `CRPS` (`0.4382` vs. `0.4462`), `NLL` (`1.0436` vs. `1.0625`), and
+# `cde_loss` (`-0.5061` vs. `-0.4914`), while TFMs nearly halve `GBT` error.
 
 # %% Score all five models on the shared pool grid (Table 2, Fig 2A)
-# 1. Score TabPFN, TabICL, and the geometric pool on pool_h.grid_.
-models_h = [
-    (f"TabPFN ({tabpfn_h.provenance_['version']})", tabpfn_h),
-    (f"TabICL ({tabicl_h.provenance_['version']})", tabicl_h),
-    ("Geo Pool (4:1 PFN+ICL)", pool_h),
+# 1. Score standalone TabPFN, TabICL, and 1:1 geometric pool on pool_a.grid_.
+models_a = [
+    (f"TabPFN ({tabpfn_a.provenance_['version']})", tabpfn_a),
+    (f"TabICL ({tabicl_a.provenance_['version']})", tabicl_a),
+    ("Geo Pool (1:1 PFN+ICL)", pool_a),
 ]
-rows_h, pit_h = [], {}
-for label, clf in models_h:
+rows_a, pit_a = [], {}
+for label, clf in models_a:
     t0 = time.perf_counter()
-    dist_h = clf.predict_distribution(test_h.X)
-    row_h, pit_vals = score_distribution(
-        dist_h, pool_h.grid_, test_h.y, label, time.perf_counter() - t0, "mean"
+    dist_a = clf.predict_distribution(test_a.X)
+    row_a, pit_vals = score_distribution(
+        dist_a, pool_a.grid_, test_a.y, label, time.perf_counter() - t0, "mean"
     )
-    rows_h.append(row_h)
-    pit_h[label] = pit_vals
+    rows_a.append(row_a)
+    pit_a[label] = pit_vals
 
-# 2. Add scikit-learn GBT and Ridge point baselines on identical splits.
+# 2. Add GBT and standardized float-cast Ridge baselines on identical splits.
 for label, base_clf in [
-    ("GBT", ensemble.HistGradientBoostingRegressor(random_state=SEED)),
+    ("GBT", ensemble.HistGradientBoostingRegressor(
+        categorical_features="from_dtype", random_state=SEED
+    )),
     ("Ridge", pipeline.make_pipeline(
-        preprocessing.StandardScaler(), linear_model.Ridge(alpha=1.0)
+        preprocessing.FunctionTransformer(
+            pd.DataFrame.astype, kw_args={"dtype": np.float64}
+        ),
+        preprocessing.StandardScaler(),
+        linear_model.Ridge(alpha=1.0),
     )),
 ]:
-    rows_h.append(score_point_baseline(
-        label, base_clf, train_h.X, train_h.y, test_h.X, test_h.y
+    rows_a.append(score_point_baseline(
+        label, base_clf, train_a.X, train_a.y, test_a.X, test_a.y
     ))
 
-# 3. Display Table 2 and Figure 2A comparison bars.
-df_h = pd.DataFrame(rows_h).set_index("model")
-show_table(df_h, decimals=4)
-plot_houses_benchmark(df_h)
+# 3. Display Table 2 comparing all five models on identical splits.
+df_a = pd.DataFrame(rows_a).set_index("model")
+show_table(df_a, decimals=4)
 
 # %% [markdown]
-# Figure 2A sets point RMSE across all five models next to CRPS for the three
-# TFM runs. Next, Figure 2B plots calibration directly from the cached `pit_h`
-# arrays with no extra GPU passes: calibrated predictions give a flat PIT
-# histogram near the dashed `1.0` density line, a PIT Q-Q curve hugging the 1:1
-# diagonal (an S-shape warns of under- or over-dispersion), and an empirical
-# coverage curve tracking nominal containment from 0% to 100%.
-#
-# > **Side note on ensembling:** Equal geometric weights make sense when members
-# > sit close in accuracy (such as TabPFN + LimiX + TabFM on large catalogs, or
-# > complementary feature views). When one backend trails clearly on single-model
-# > validation scores, down-weight the weaker member or test `pooling="linear"`
-# > if you want to preserve broader tail uncertainty.
+# Plotting point `RMSE` beside distributional `CRPS` (`Figure 2A`) makes both
+# comparisons visual before we inspect calibration curves.
 
-# %% Render calibration trio for TabPFN, TabICL, and their geometric pool (Fig 2B)
-# Plot PIT histogram, Q-Q diagonal, and coverage curve from cached pit_h arrays.
-plot_calibration_trio(pit_h)
+# %% Plot five-model RMSE alongside three-TFM CRPS (Fig 2A)
+# Display side-by-side RMSE and CRPS bar charts with numeric value labels.
+plot_tabarena_benchmark(df_a, "dB")
+
+# %% [markdown]
+# ### Reading PIT and Coverage Diagnostics (How to Audit Uncertainty)
+#
+# Table 2 reports `cov_68`, `cov_95`, and `pit_ks`, while Figure 2A tracks accuracy
+# via `RMSE` and `CRPS`. Before reading calibration plots on real data, let's check
+# how uncertainty quantification (UQ) curves separate **calibration** (how honest
+# probabilities are) from **sharpness** (how tight credible intervals stay).
+#
+# The Probability Integral Transform (PIT) answers one question: *at which percentile
+# of my predicted CDF did truth land?* Compute $u_i = \hat{F}_i(y_i)$ on held-out
+# queries. Because calibrated outcomes hit every quantile equally often, $u_i$ follows
+# $\mathrm{Uniform}(0, 1)$, matching the dashed horizontal line on a PIT histogram and
+# the 1:1 diagonal on both PIT Q-Q and empirical-coverage panels (`Figure 2B`).
+#
+# %% [markdown]
+# Three failure signatures pop out across the trio in `lazy.plotting`:
+#
+# - **Overconfident (narrow):** Extremes surprise the model, packing PIT near 0
+#   and 1 (U-shape); Q-Q draws an S-curve (below diagonal left, above right),
+#   and coverage sits **below** diagonal.
+# - **Underconfident (wide):** Truth hugs the center, creating a central PIT dome,
+#   a mirrored S-curve on Q-Q (above left, below right), and coverage bending
+#   **above** diagonal.
+# - **Biased high ($\hat{\mu} > y$):** Truth falls in left tails, pushing PIT
+#   near 0 and dropping Q-Q **below** diagonal everywhere (flipped for low bias).
+#
+# > **Sidebar: Calibration alone is not enough.** A constant climatology prior
+# > has flat PIT yet terrible `CRPS` and `NLL`, and coverage curves can hide mean
+# > bias when left and right tail misses balance. Check all three panels together
+# > (`Figure 2B`).
+
+# %% Illustrate four synthetic UQ regimes across PIT histogram, Q-Q, and coverage (Fig 2B)
+# Draw 4,000 normal truths against calibrated and misspecified CDFs.
+plot_uq_rosetta_stone(SEED)
+
+# %% [markdown]
+# Now apply that visual key directly to our real `tabarena_airfoil_self_noise` PIT
+# arrays in Figure 2C (`plot_calibration_trio(pit_a)`): all three TFM models follow
+# the 1:1 line closely while showing slight **underconfidence** (`cov_68` around
+# `0.75` to `0.79`, a gentle central excess, and coverage slightly above diagonal).
+
+# %% Render calibration trio for TabPFN, TabICL, and their geometric pool (Fig 2C)
+# Plot airfoil PIT histogram, Q-Q diagonal, and coverage curve.
+plot_calibration_trio(pit_a)
 
 # %% [markdown]
 # ### 2B. Skewed Targets, Grid Pitfalls, and Exact Log Transforms *(Optional Skip A)*
@@ -1459,9 +1591,9 @@ plot_calibration_trio(pit_h)
 # > $p_Y(y \mid x) = p_W(\ln y \mid x) / y$. Evaluating $1/y$ only at bin centers
 # > introduces quadrature drift across wide log-spaced bins, whereas matched
 # > histogram grids (`normalization="histogram"`) conserve total mass exactly on
-# > any bin spacing (`Table 3`, `Figure 2C`).
+# > any bin spacing (`Table 3`, `Figure 2D`).
 
-# %% Compare linear vs exact log-space grid on bimodal insurance charges (Table 3, Fig 2C)
+# %% Compare linear vs exact log-space grid on bimodal insurance charges (Table 3, Fig 2D)
 # 1. Load insurance charges and fit models on raw y vs. log(y).
 ins_train, ins_test = datasets.load_dataset(
     "tabarena_healthcare_insurance_expenses", split=True, fold=0
@@ -1486,7 +1618,7 @@ pdfs_ins_from_log = (
     ins_log.predict_proba(ins_test.X, y_grid=grid_ins_log) * grid_ins_log.widths
 ) / grid_ins_y.widths
 
-# 4. Compare scores (Table 3) and inspect six policy densities (Fig 2C).
+# 4. Tabulate linear vs. log-rebinned probability scores (Table 3).
 ins_comp = pd.concat([
     metrics.summarize(
         ins_test.y, grid_ins_y, pdfs_ins_lin, point="median", label="Linear fit"
@@ -1500,6 +1632,14 @@ ins_comp = pd.concat([
 ]]
 show_table(ins_comp, decimals=4)
 
+# %% [markdown]
+# > **Reading Figure 2D:** Each panel overlays the raw linear-scale fit (solid
+# > blue) against the mass-conserving log-rebinned density (dashed vermilion)
+# > for one test policy; watch the log fit track sharp multimodal spikes without
+# > bleeding below zero.
+
+# %% Plot six held-out insurance policy densities (Fig 2D)
+# Compare raw linear vs. log-rebinned TabPFN densities on six test rows.
 plot_insurance_pdfs(
     grid_ins_y, pdfs_ins_lin, pdfs_ins_from_log, ins_test.y, SEED
 )
@@ -1509,12 +1649,12 @@ plot_insurance_pdfs(
 #
 # Is the accuracy gap between a TFM and `HistGradientBoosting` larger or smaller
 # than the spread across train/test folds? Swap `EX_TASK` (try
-# `"tabarena_airfoil_self_noise"` or `"ctr23_energy_efficiency"`) or flip
+# `"ctr23_energy_efficiency"` or `"tabarena_used_fiat_500"`) or flip
 # `EX_BACKEND` between `"tabpfn"` and `"tabicl"` over `EX_N_SPLITS = 3` folds,
-# then inspect the mean/std table and fold-by-fold bars (`Figure 2D`).
+# then inspect the mean/std table and fold-by-fold bars (`Figure 2E`).
 
 # %% Explore 2: multi-split benchmark across pinned OpenML folds
-EX_TASK = "tabarena_airfoil_self_noise"  # Try "ctr23_energy_efficiency".
+EX_TASK = "ctr23_energy_efficiency"  # Try "tabarena_used_fiat_500".
 EX_BACKEND = "tabpfn"  # Try "tabicl".
 EX_N_ESTIMATORS = 4
 EX_N_SPLITS = 3
@@ -1539,9 +1679,16 @@ for fold_idx in range(EX_N_SPLITS):
         "tfm_crps": row_f["crps"], "tfm_cov68": row_f["cov_68"],
     })
 
-# 2. Aggregate fold mean/std and plot per-fold comparison (Fig 2D).
+# 2. Tabulate fold-by-fold means and standard deviations.
 split_df = pd.DataFrame(split_rows)
 show_table(split_df.set_index("fold").agg(["mean", "std"]), 4)
+
+# %% [markdown]
+# Comparing per-fold bars beside the dashed fold averages (`Figure 2E`) shows
+# whether the TFM advantage exceeds split-to-split variance.
+
+# %% Plot fold-by-fold RMSE bars (Fig 2E)
+# Plot per-fold TFM vs. HistGBT RMSE with dashed horizontal fold means.
 plot_fold_comparison(split_df, EX_TASK, EX_BACKEND)
 
 # %% [markdown]
@@ -1558,7 +1705,8 @@ plot_fold_comparison(split_df, EX_TASK, EX_BACKEND)
 # alongside `HistGradientBoostingRegressor` (`Figure 3A`).
 
 # %% Measure learning curve across context sizes from 50 to 5,000 rows (Fig 3A)
-# 1. Shuffle training rows once for nested i.i.d. subsets and fix 2k queries.
+# 1. Load tabarena_houses, shuffle rows once, and fix 2,000 test queries.
+train_h, test_h = datasets.load_dataset("tabarena_houses", split=True, fold=0)
 shuf_idx = rng.permutation(len(train_h))
 x_h_shuf = train_h.X.iloc[shuf_idx].reset_index(drop=True)
 y_h_shuf = train_h.y[shuf_idx]
@@ -1583,9 +1731,17 @@ for n_ctx in (50, 150, 500, 1_500, 5_000):
         "gbt_rmse": rmse(gbt_sub.predict(X_h_lc), y_h_lc),
     })
 
-# 3. Tabulate scores and plot learning curves (Fig 3A).
+# 3. Tabulate learning-curve scores across context sizes.
 lc_table = pd.DataFrame(lc_rows)
 show_table(lc_table.set_index("n_context"), decimals=4)
+
+# %% [markdown]
+# Plotting `CDE loss` and `RMSE` against $\log N_{\text{ctx}}$ (`Figure 3A`)
+# shows how synthetic structural priors give TFMs an early accuracy edge at
+# small context budgets.
+
+# %% Plot sample-efficiency learning curve vs. HistGBT (Fig 3A)
+# Plot TabPFN CDE loss and RMSE alongside HistGBT on a log context-size axis.
 plot_learning_curve(lc_table, "LnMedianHouseValue")
 
 # %% [markdown]
@@ -1638,6 +1794,14 @@ row_r, pit_r = score_distribution(
 )
 
 show_table(pd.DataFrame([row_b, row_r]).set_index("model"), decimals=4)
+
+# %% [markdown]
+# `Figure 3B` contrasts both diagnostics side by side: adding 150 shifted-regime
+# examples flattens the skewed PIT histogram toward uniform and centers the
+# prediction residuals on zero.
+
+# %% Plot shifted vs. repaired PIT and residual errors (Fig 3B)
+# Overlay before/after PIT histograms and mean residual errors (150 cal rows).
 plot_shift_repair(
     pit_b, pit_r, y_target, d_bias.mean(), d_rep.mean(), 150, "MedianIncome"
 )
@@ -1645,30 +1809,33 @@ plot_shift_repair(
 # %% [markdown]
 # **Explore 3 (5 min): How Many Representative Rows Repair a Shift?**
 #
-# How few calibration rows (`EX_CAL_N`) does it take to fix an income shift vs. a
-# spatial north-south split (`EX_SHIFT_COL = "Latitude"`)? Change `EX_CAL_N`
-# (`50`, `150`, `400`) or swap `EX_SHIFT_COL` between `"MedianIncome"` and
-# `"Latitude"` and watch `pit_ks` fall toward zero while `cov_68` recovers toward
-# `0.68` (`Figure 3C`).
+# How few calibration rows does it take to fix an income shift vs. a spatial
+# north-south split (`EX_SHIFT_COL = "Latitude"`)? Edit `EX_CAL_COUNTS` to supply
+# any list of calibration counts or swap `EX_SHIFT_COL` between `"MedianIncome"`
+# and `"Latitude"`, then watch empirical `68%` / `95%` coverage settle onto their
+# nominal targets while `pit_ks` drops toward the 95% uniform noise band
+# (`Figure 3C`).
 
 # %% Explore 3: calibration repair sensitivity across shift column and sample count
 EX_SHIFT_COL = "MedianIncome"  # Try "Latitude" for north-to-south shift.
-EX_CAL_N = 150  # Try 50, 150, or 400 calibration rows.
+EX_CAL_COUNTS = (0, 10, 25, 50, 100, 150, 300)  # Edit or supply custom counts.
 
-# 1. Split populations along EX_SHIFT_COL median.
+# 1. Split populations on EX_SHIFT_COL median and sort sweep counts.
 col_med = float(np.median(train_h.X[EX_SHIFT_COL]))
 in_mask = (train_h.X[EX_SHIFT_COL] >= col_med).to_numpy()
 out_te = (test_h.X[EX_SHIFT_COL] < col_med).to_numpy()
+cal_grid = sorted({0, *(int(n) for n in EX_CAL_COUNTS)})
+max_cal = cal_grid[-1]
 
 x_b_ex = train_h.X[in_mask].iloc[:2_000]
 y_b_ex = train_h.y[in_mask][:2_000]
 x_t_ex = test_h.X[out_te].iloc[:2_000]
 y_t_ex = test_h.y[out_te][:2_000]
 
-# 2. Sweep calibration row counts and measure PIT KS and coverage recovery.
+# 2. Sweep calibration row counts and record coverage + PIT KS recovery.
 sweep_rows = []
 pit_ex_by_n = {}
-for cal_count in sorted({0, 25, EX_CAL_N}):
+for cal_count in cal_grid:
     x_c_ex = train_h.X[~in_mask].iloc[:cal_count]
     y_c_ex = train_h.y[~in_mask][:cal_count]
     m_ex_rep = lazy.LazyModel("tabpfn", n_estimators=4, random_state=SEED).fit(
@@ -1683,11 +1850,20 @@ for cal_count in sorted({0, 25, EX_CAL_N}):
     sweep_rows.append(row_ex_rep)
     pit_ex_by_n[cal_count] = pit_ex_vals
 
-# 3. Tabulate sweep and plot calibration repair curves (Fig 3C).
+# 3. Tabulate metrics across all user-configured calibration counts.
 sweep_df = pd.DataFrame(sweep_rows).set_index("cal_rows")
 show_table(sweep_df, decimals=4)
+
+# %% [markdown]
+# `Figure 3C` separates empirical `68%` / `95%` coverage (left) from `PIT KS`
+# distance against its shaded 95% uniform sampling-noise band (middle) and the
+# endpoint PIT histograms (right).
+
+# %% Plot three-panel calibration repair curves (Fig 3C)
+# Render coverage trajectory, PIT KS with uniform band, and endpoint PIT.
 plot_calibration_sweep(
-    sweep_df, pit_ex_by_n[0], pit_ex_by_n[EX_CAL_N], EX_CAL_N, EX_SHIFT_COL
+    sweep_df, pit_ex_by_n[0], pit_ex_by_n[max_cal],
+    max_cal, EX_SHIFT_COL, n_eval=len(y_t_ex),
 )
 
 # %% [markdown]
@@ -1696,34 +1872,59 @@ plot_calibration_sweep(
 #
 # ### 4A. Feature Permutation, Correlated Groups, and Density Buildup (`tabarena_houses`)
 #
-# Since TFMs carry no regression weights or split thresholds, `lazy.interp`
-# measures how the **entire conditional distribution** shifts under feature
-# perturbations or context swaps. Pass held-out queries (`X_test`, never
-# `X_train` context rows the model can look up directly), and note the sign:
-# loss metrics (`"cde_loss"`, `"crps"`, `"nll"`) report the **drop in loss**
-# (`baseline - modified`, positive means helpful), while `"mean"` gives signed
-# shifts (`importance(signed=False)` prevents cancellation). Next we run
-# permutation and grouped importance (`Figure 4A`) on a 2,000-row TabPFN fit.
+# Standard regression models expose coefficients or tree splits, whereas a TFM
+# computes predictions in one forward pass over raw context rows. To inspect
+# what drove those predictions without retraining weights, `lazy.interp` measures
+# how the **entire conditional density** shifts when predictors or context rows
+# change. Always score held-out queries (`X_test`), never context rows the model
+# can look up directly.
+#
+# %% [markdown]
+# By convention in `lazy.interp`, loss metrics (`"cde_loss"`, `"crps"`,
+# `"nll"`) report the **drop in loss** (`baseline - modified`, so positive bars
+# mean keeping the feature helps), while `"mean"` tracks signed target shifts.
+# Next we fit a compact 2,000-row TabPFN model and run single-column **permutation
+# importance**: `interp.explain(..., method="permutation")` shuffles one test
+# column at a time across held-out rows and records how much worse each score
+# gets (`Figure 4A`).
 
-# %% Permutation importance and semantic groups on tabarena_houses (Fig 4A)
+# %% Fit compact houses model and tabulate single-column permutation importance
 # 1. Fit compact 2,000-row context (n_estimators=4) for interactive T4 speed.
 tabpfn_h_fast = lazy.LazyModel("tabpfn", n_estimators=4, random_state=SEED).fit(
     x_h_shuf.iloc[:2_000], y_h_shuf[:2_000]
 )
 X_h_eval, y_h_eval = test_h.X.iloc[:300], test_h.y[:300]
 
-# 2. Score single-column permutation importance across all metrics.
+# 2. Shuffle one held-out column at a time and tabulate loss increases.
 perm_h = interp.explain(
     tabpfn_h_fast, X_h_eval, y_h_eval,
     metric=["cde_loss", "crps", "nll", "mean"],
     method="permutation", random_state=SEED,
 )
-print("Houses permutation importance (positive = improves score):")
 show_table(perm_h.importance(), decimals=4)
+
+# %% [markdown]
+# Plotting `CRPS` and `NLL` permutation importance with bootstrap query
+# uncertainty bars (`Figure 4A`) highlights which single columns dominate both
+# sharpness and tail log-likelihood.
+
+# %% Plot single-column permutation importance bars (Fig 4A)
+# Bar height shows average loss drop when column stays unshuffled (+ bootstrap).
 perm_plot = perm_h.plot(["crps", "nll"], uncertainty="bootstrap")
 plt.show()
 
-# 3. Group correlated columns so redundant features can't mask each other.
+# %% [markdown]
+# > **Side note on correlated features:** Shuffling `Latitude` alone while
+# > freezing `Longitude` generates physically impossible houses in the Pacific
+# > Ocean or Mojave Desert, and correlated variables split importance credit.
+#
+# Grouping predictors by physical meaning (`income`, `location`, `size_density`,
+# `age`) shuffles an entire correlated block together so geography moves intact
+# across California (`importance(signed=False)` prevents opposite-sign mean
+# shifts from canceling).
+
+# %% Tabulate semantic-group permutation importance on tabarena_houses
+# Group correlated columns so geography and dwelling size stay coupled.
 houses_groups = {
     "income": ["MedianIncome"],
     "location": ["Latitude", "Longitude"],
@@ -1734,23 +1935,26 @@ group_h = interp.explain(
     tabpfn_h_fast, X_h_eval, y_h_eval, metric=["crps", "nll", "mean"],
     method="permutation", groups=houses_groups, random_state=SEED,
 )
-print("Grouped permutation importance (signed=False shows |mean| impact):")
 show_table(group_h.importance(signed=False), decimals=4)
+
+# %% [markdown]
+# Figure 4B shows the grouped importance ranking once `Latitude` and `Longitude`
+# move together as one coherent spatial block.
+
+# %% Plot semantic-group permutation importance bars (Fig 4B)
+# Compare grouped CRPS and NLL importance with bootstrap error bars.
 group_plot = group_h.plot(["crps", "nll"], uncertainty="bootstrap")
 plt.show()
 
 # %% [markdown]
-# > **Side note:** Shuffling correlated features independently creates impossible
-# > houses: permuting `Latitude` while leaving `Longitude` fixed drops a district
-# > straight into the Pacific Ocean or the Mojave Desert!
-#
-# `interp.buildup` avoids off-manifold combinations by refitting clones as
-# semantic feature groups enter one at a time. In Figure 4B (`row=0`), you can
-# watch the density sharpen step by step from the uninformative noise baseline
-# at the top to the full posterior at the bottom, with groups ordered by how much
-# each improves that single query district (`row=0` via `order="row"`).
+# Permutation breaks feature joint distributions; **sequential density buildup**
+# (`interp.buildup`) avoids off-manifold combinations completely. Starting from
+# an uninformative noise-only baseline (top ridge in `Figure 4C`), `buildup`
+# refits clones as semantic groups enter one by one in greedy order for test
+# district `row=0` (`order="row"`), letting you watch its predicted density
+# lock onto the true log price at the bottom.
 
-# %% Sequential density buildup ridgeline for one California district (Fig 4B)
+# %% Sequential density buildup ridgeline for one California district (Fig 4C)
 # Refit clones as groups enter sequentially for row 0 (ranked by row gain).
 buildup_h = interp.buildup(
     tabpfn_h_fast,
@@ -1813,7 +2017,7 @@ plt.show()
 release_models(
     globals(),
     [
-        "pool_h", "tabpfn_h", "tabicl_h", "tabpfn_h_fast",
+        "pool_a", "tabpfn_a", "tabicl_a", "tabpfn_h_fast",
         "ins_linear", "ins_log", "m_lc", "m_bias", "m_rep", "m_ex_rep",
     ],
 )
@@ -1837,9 +2041,9 @@ show_table(smooth_c.evaluate(c_test.X, c_test.y, method="mode").T, decimals=4)
 # Let's run permutation, `loco`, sampled `shapley` (`n_permutations=16`), and
 # integrated gradients (`DEFAULT_STEPS = 128`) side by side on the same 30
 # held-out concrete mixes, check Shapley's exact additivity and IG's Riemann error
-# via `sum_error`, and compare rankings in Table 5 and Figure 4C.
+# via `sum_error`, and inspect Table 5.
 
-# %% Compare permutation, LOCO, sampled Shapley, and IG on concrete (Table 5)
+# %% Compute permutation, LOCO, sampled Shapley, and IG on concrete (Table 5)
 # 1. Run all four global/local attribution methods on the same 30 mixes.
 perm_c = interp.explain(
     smooth_c, X_c_eval, y_c_eval, metric=METRICS_C,
@@ -1868,7 +2072,7 @@ print(
     f"IG: {ig_err:.2e} MPa"
 )
 
-# 3. Assemble Table 5 and compare rankings visually (Fig 4C).
+# 3. Assemble Table 5 across all four methods sorted by Shapley CRPS.
 comp_c = pd.DataFrame({
     "perm_crps": perm_c.importance()["crps"],
     "loco_crps": loco_c.importance()["crps"],
@@ -1878,26 +2082,46 @@ comp_c = pd.DataFrame({
     "ig_mean_abs": ig_c.importance(signed=False)["mean"],
 }).sort_values("shap_crps", ascending=False)
 show_table(comp_c, decimals=3)
+
+# %% [markdown]
+# Figure 4D plots all four `crps` attribution rankings side by side so you can
+# verify where permutation, refits (`loco`, Shapley), and path gradients agree on
+# cement and curing age.
+
+# %% Plot four-method CRPS comparison across concrete ingredients (Fig 4D)
+# Plot grouped horizontal bars comparing Permutation, LOCO, Shapley, and IG.
 plot_method_comparison(comp_c)
 
 # %% [markdown]
-# In Table 5 and Figure 4C, `crps` ranks cement and curing age near the top
-# across all four methods, while signed `"mean"` shifts largely cancel out across
-# mixes unless you ask for absolute magnitudes (`signed=False`). Next, Figure 4D
-# plots Shapley bars (`crps`, `nll`, `mean`), a per-row `beeswarm` plot colored by
-# ingredient amount, and per-row Shapley `mean` impact against curing age on a
-# log axis.
+# Shapley values decompose each batch's prediction into per-ingredient MPa
+# contributions relative to the baseline. First, `shap_c.plot(METRICS_C)`
+# (`Figure 4E`) averages contributions globally across `CRPS`, `NLL`, and signed
+# `mean` (notice why signed `mean` shifts near zero unless positive and negative
+# batches stay separate via `signed=False`).
 
-# %% Plot Shapley bars, beeswarm, and nonlinear curing-age curve (Fig 4D)
-# 1. Global Shapley bar summary across CRPS, NLL, and mean shift.
+# %% Plot global Shapley bars across CRPS, NLL, and mean shift (Fig 4E)
+# Bar chart averages feature importance across the 30 held-out concrete mixes.
 shap_bar = shap_c.plot(METRICS_C)
 plt.show()
 
-# 2. Per-mix beeswarm showing positive vs. negative directional impacts.
+# %% [markdown]
+# Global averages hide directionality. A **beeswarm plot** (`Figure 4F`) draws
+# one dot per test batch along the horizontal axis (negative pulls strength down,
+# positive pushes it up in MPa), colored from cool (low feature value) to warm
+# (high feature value).
+
+# %% Plot per-mix Shapley beeswarm colored by ingredient amount (Fig 4F)
+# Dots spread horizontally by signed MPa shift; color encodes feature value.
 shap_bee = shap_c.plot("mean", kind="beeswarm", color_by="value", X=X_c_eval)
 plt.show()
 
-# 3. Extract curing-age Shapley effect on log-age axis to trace hydration.
+# %% [markdown]
+# Plotting one column's raw value on a log axis against its per-batch Shapley
+# `mean` contribution (`Figure 4G`) exposes the learned nonlinear hydration curve:
+# early curing days raise strength rapidly before plateauing past ~28 days.
+
+# %% Plot nonlinear curing-age Shapley curve on log time axis (Fig 4G)
+# Extract curing-age column and scatter per-batch Shapley mean effects vs. age.
 age_candidates = [col for col in X_c_eval.columns if "age" in col.lower()]
 age_col = age_candidates[0] if age_candidates else X_c_eval.columns[-1]
 fig, ax = plt.subplots(figsize=(5.6, 3.6), layout="constrained")
@@ -1913,21 +2137,17 @@ ax.set_title("Nonlinear curing-age law recovered in context")
 plt.show()
 
 # %% [markdown]
-# Figure 4D confirms the physical signs directly: higher cement and longer
-# curing push predicted strength up, extra water pulls it down, and strength gain
-# climbs sharply in early curing days before flattening past roughly 28 days.
+# ### Tracing Query Predictions Back to Individual Context Rows (`explain_context`)
 #
-# To trace which individual **training context mixes** pull a single query's
-# prediction up or down, `interp.explain_context(..., method="gradient")` computes
-# context sensitivities on `X_c_eval.iloc[:3]`. In Figure 4E, `ctx_c.top` prints
-# the mixes shifting query row 0's predicted mean most strongly, `plot_density`
-# overlays the query's predicted density onto those high-influence training
-# targets, and `plot_neighbors` places query row 0 above up to three positive- and
-# three negative-influence training mixes (up to seven strips total). Day 2
-# carries this same `plot_neighbors` view into multimodal posters and text.
+# Feature attribution asks *which column* mattered; **context attribution** asks
+# *which historical training examples* the TFM leaned on for one prediction.
+# Because attention keeps every training row live inside the forward pass,
+# `interp.explain_context(..., method="gradient")` differentiates test mix 0's
+# predicted distribution with respect to each context row, ranking which batches
+# pull that prediction upward (`positive`) or downward (`negative`).
 
-# %% Attribute query predictions back to individual context rows (Fig 4E)
-# 1. Rank training mixes pulling query row 0's mean strength up or down.
+# %% Compute context influence and list top context mixes for query 0
+# Rank training context mixes by signed gradient pull on query mix 0's mean.
 ctx_c = interp.explain_context(
     smooth_c, X_c_eval.iloc[:3], y_c_eval[:3], c_train.X, c_train.y,
     metric=METRICS_C, method="gradient",
@@ -1935,11 +2155,27 @@ ctx_c = interp.explain_context(
 top_c0 = ctx_c.top(3, "mean", X_context=c_train.X)
 show_table(top_c0[top_c0["row"] == 0], decimals=2)
 
-# 2. Overlay predicted density beside influential context targets and strips.
+# %% [markdown]
+# Next, `ctx_c.plot_density` (`Figure 4H`) overlays query mix 0's full predicted
+# strength PDF onto those highest-influence training labels (`+` pull above the
+# mean in blue, `-` pull below in vermilion) so you can check how individual
+# context targets anchor the posterior.
+
+# %% Overlay predicted density beside influential context targets (Fig 4H)
+# Show query mix 0 density against target strengths of top influential batches.
 dens_plot = ctx_c.plot_density(
     0, model=smooth_c, X=X_c_eval.iloc[:3], metric="mean"
 )
 plt.show()
+
+# %% [markdown]
+# Finally, `ctx_c.plot_neighbors` (`Figure 4I`) puts query mix 0 at the top above
+# up to three positive-pull and three negative-pull training batches so you can
+# inspect the raw recipes side by side (Day 2 extends this exact view to movie
+# posters and text).
+
+# %% Display query mix 0 beside top positive/negative context neighbors (Fig 4I)
+# Lay out feature strips for query mix 0 and top influential context batches.
 nb_plot = ctx_c.plot_neighbors(
     0, X=X_c_eval.iloc[:3], X_context=c_train.X, metric="mean", max_neighbors=3
 )
@@ -1952,9 +2188,9 @@ plt.show()
 # Swap `EX_INTERP_METHOD` between `"permutation"` and `"loco"`, or change
 # `EX_AGE_CUT` (`7`, `14`, `28` days; capped at 80 rows per group so `"loco"`
 # finishes fast on T4), and see which ingredients trade places in Table 6 and
-# Figure 4F.
+# Figure 4J.
 
-# %% Explore 4: compare feature importance for young vs mature concrete mixes
+# %% Explore 4: compute young vs. mature concrete importance table (Table 6)
 EX_INTERP_METHOD = "permutation"  # Try "loco" for exact column refits.
 EX_AGE_CUT = 14.0
 
@@ -1974,12 +2210,20 @@ expl_mature = interp.explain(
     random_state=SEED,
 )
 
-# 3. Tabulate regime shift and plot side-by-side CRPS bars (Table 6, Fig 4F).
+# 3. Tabulate regime shift sorted by mature CRPS importance (Table 6).
 regime_table = pd.DataFrame({
     f"crps (age <= {EX_AGE_CUT:.0f}d)": expl_young.importance()["crps"],
     f"crps (age > {EX_AGE_CUT:.0f}d)": expl_mature.importance()["crps"],
 }).sort_values(f"crps (age > {EX_AGE_CUT:.0f}d)", ascending=False)
 show_table(regime_table, decimals=3)
+
+# %% [markdown]
+# > **Reading Figure 4J:** Compare light-blue bars (young batches <= 14 d,
+# > hydration still active) against dark-blue bars (mature > 14 d, cement and
+# > water ratios dominate).
+
+# %% Plot side-by-side CRPS bars for young vs. mature concrete mixes (Fig 4J)
+# Compare ingredient importance between young and mature curing regimes.
 plot_regime_importance(regime_table, EX_AGE_CUT)
 
 # %% [markdown]
@@ -2075,7 +2319,7 @@ if RUN_DC1:
 #
 # **Checklist before trusting a TFM run:**
 # - **Match evaluation to noise and support:** Keep target noise consistent when checking coverage, avoid extrapolating outside context bounds, and check whether custom `y_grid` limits clip density tails or require bin-mass rebinning ($\Delta w_j / \Delta y_j$).
-# - **Benchmark fairly and blend with intent:** Run pinned splits (`TabArena` / `CTR23`), inspect single-member scores before equal-weighting (`weights=[4, 1]` kept `RMSE` and `NLL` close to TabPFN alone while cutting `cde_loss`), and fold ~150 representative rows into context when selection shifts.
+# - **Benchmark fairly and blend with intent:** Run pinned splits (`TabArena` / `CTR23`), inspect single-member scores alongside calibration trios (geometric pooling beat both `TabPFN` and `TabICL` across every score on `tabarena_airfoil_self_noise` while equal pooling can stall if one backend trails far behind), and fold representative rows into context when selection shifts.
 # - **Cross-check interpretability (`lazy.interp`):** Never attribute on context rows, track `-loss` sign conventions, and verify permutation or LOCO against `buildup`, Shapley (`sum_error`), integrated gradients, and `explain_context`.
 #
 # %% [markdown]
