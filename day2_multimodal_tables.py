@@ -1899,7 +1899,7 @@ for label, est in [
     )
     ens_rows.append(row_e)
     ens_pit[label], all_pdfs[label] = pit_e, dist_e.on_grid(common_grid)
-release_models(globals(), ["ens_geo"])
+release_models(globals(), ["ens_geo", "est", "dist_e"])
 
 # %% [markdown]
 # Now we fit `ens_lin` (`pooling="linear"`) alone, evaluate it on the same
@@ -1921,7 +1921,7 @@ row_l, pit_l = score_distribution(
 ens_rows.append(row_l)
 ens_pit["Linear pool"] = pit_l
 all_pdfs["Linear pool"] = dist_l.on_grid(common_grid)
-release_models(globals(), ["ens_lin"])
+release_models(globals(), ["ens_lin", "dist_l"])
 
 # 2. Pick top-2 test films with largest L1 PDF disagreement and display Table 2.
 l1_diff = np.sum(
@@ -2025,7 +2025,7 @@ release_models(
     globals(),
     [
         "tab_eq", "tab_raw", "base_16_pipe", "base_120_pipe", "adaptive_pipe",
-        "m_pfn", "m_icl", "ens_geo", "ens_lin", "tab_ens",
+        "m_pfn", "m_icl", "ens_geo", "ens_lin", "est", "tab_ens",
         "X_ctx_tab", "X_qry_tab",
     ],
 )
@@ -2155,8 +2155,10 @@ row_expl = interp.explain(
 
 # %% Render pixel and word-token attribution card (Fig 5B)
 # Aggregate raw pixel gradients onto CLIP 16x16 patches beside shaded tokens.
+card_fig = plt.figure(figsize=(10.5, 13.0), layout="constrained")
 card = plotting.plot_row(
-    row_expl, 0, X=X_qry_num.iloc[[demo_row]], model=grad_pipe, patch=16
+    row_expl, 0, X=X_qry_num.iloc[[demo_row]], model=grad_pipe, patch=16,
+    fig=card_fig,
 )
 plt.show()
 
@@ -2217,7 +2219,9 @@ plt.show()
 
 # %% Fit full-split multimodal TabPFN and score all 4,188 test films (Table 3)
 # 1. Free earlier interpretability pipelines and fit on full training split.
-release_models(globals(), ["base_pipe", "grad_pipe", "row_expl", "ctx_expl"])
+release_models(
+    globals(), ["base_pipe", "grad_pipe", "row_expl", "ctx_expl", "est"]
+)
 final_pipe = lazy.make_pipeline(
     lazy.Tabularizer(MODALITIES, random_state=SEED),
     lazy.LazyModel("tabpfn", n_estimators=4, random_state=SEED),
@@ -2226,7 +2230,7 @@ t0 = time.perf_counter()
 final_pipe.fit(train.X, train.y)
 fit_s = time.perf_counter() - t0
 
-# 2. Score all 4,188 test films in one forward pass and display Table 3.
+# 2. Score all 4,188 test films, print Table 3, and release model VRAM.
 t0 = time.perf_counter()
 dist_full = final_pipe.predict_distribution(test.X)
 pred_s = time.perf_counter() - t0
@@ -2237,6 +2241,7 @@ row_full, pit_full = score_distribution(
     elapsed_s=pred_s, point="median",
 )
 show_table(pd.DataFrame([row_full]).set_index("model"), decimals=4)
+release_models(globals(), ["final_pipe"])
 
 # %% [markdown]
 # **How to read Figure 6A:** Left checks point accuracy (`median` predictions
@@ -2254,12 +2259,11 @@ plot_full_split_diagnostics(test.y, med_full, pit_full)
 # **How to read Figure 6B:** Isolating the four held-out test films with the
 # widest 68% credible intervals pairs each poster above its predicted
 # conditional density $p(y \mid x)$. Check whether sparse text or ambiguous
-# visuals drove wider uncertainty, then free `final_pipe`.
+# visuals drove wider uncertainty on those four outliers.
 
-# %% Inspect the four most uncertain test films and reclaim VRAM (Fig 6B)
-# Draw widest 68% credible-interval test films beside PDFs and release VRAM.
+# %% Inspect the four most uncertain test films (Fig 6B)
+# Draw widest 68% credible-interval test films beside predicted PDFs.
 plot_uncertain_films(test.X, test.y, grid_full, pdfs_full, lo_full, hi_full)
-release_models(globals(), ["final_pipe"])
 
 # %% [markdown]
 # ### 6B. Astronomy Bridge I: Dynamic Range and Zoobot on Galaxy Cutouts
