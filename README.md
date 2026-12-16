@@ -35,13 +35,13 @@ Materials for the two-day hands-on workshop hosted by the University of Arizona 
 
 | Time | Block | Focus |
 |---|---|---|
-| `0:00 to 0:08` | **0. Setup and Helpers** | T4 runtime switch, install (`[tabpfn,encoders,multabench]`), guards, and plotting helpers |
+| `0:00 to 0:08` | **0. Setup and Helpers** | T4 runtime switch, install (`[tabpfn,tabicl,encoders,multabench]`), guards, and plotting helpers |
 | `0:08 to 0:16` | **1. Exploring MulTaBench** | 40-table suite, Letterboxd (`poster` + 3 texts + table), completeness, and `plot_rows` strips |
-| `0:16 to 0:34` | **2. Embedding Geometry** | `lazy.encoders`, disk cache, $1/\sqrt{d}$ cosine shell, PCA scree + t-SNE, 25-NN probe, and **Explore 1** (DINOv2 vs. CLIP/SigLIP 2) |
-| `0:34 to 0:46` | **3. `Tabularizer` & Baselines** | Equal-variance PCA fusion, single-modality and classical ablations, and **Explore 2** (text columns and weighting) |
-| `0:46 to 1:06` | **4. Design Choices** | `n_columns` sweep, episodic `AdaptiveReducer`, geometric vs. linear pooling, and `bag_size` *(Optional Skip A)* |
-| `1:06 to 1:20` | **5. Multimodal `lazy.interp`** | `groups_by(by="modality")`, end-to-end `plot_row` pixel/token cards, and `plot_neighbors` |
-| `1:20 to 1:28` | **6. Full Split & Astronomy** | Full `8,376` context run, galaxy flux `stretch="item"` vs. `"context"` with Zoobot, `plasticc_ddf`, and **Explore 3** *(Optional Skip B)* |
+| `0:16 to 0:34` | **2. Embedding Geometry** | `lazy.encoders`, disk cache, anisotropy vs $1/\sqrt{d}$ null, PCA scree + t-SNE, 25-NN probe, and **Explore 1** (CLIP default; DINOv2 / SigLIP 2 swaps) |
+| `0:34 to 0:46` | **3. `Tabularizer` & Baselines** | Equal-variance PCA + `table="corr"` + image stats, single-modality and classical ablations, and **Explore 2** (text columns and weighting) |
+| `0:46 to 1:06` | **4. Design Choices** | 6-width `n_columns` sweep, full-width `AdaptiveReducer`, `TabPFN + TabICL` geometric vs. linear pooling, and pre-transformed `bag_size` *(Optional Skip A)* |
+| `1:06 to 1:20` | **5. Multimodal `lazy.interp`** | `groups_by(by="modality")`, end-to-end `plot_row` 16-px patch/token cards, and `plot_neighbors` |
+| `1:20 to 1:28` | **6. Full Split & Astronomy** | Full `8,376` context run, galaxy flux `stretch="item"` vs. `"context"` with Zoobot, `plasticc_ddf(raw=True)`, and **Explore 3** *(Optional Skip B)* |
 | `1:28 to 1:30` | **7. Recap & Next Steps** | Multimodal takeaways and `lazy.encoders` / `Tabularizer` quick reference |
 
 ## Authoring and Syncing Workflow
